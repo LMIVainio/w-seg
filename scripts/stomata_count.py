@@ -76,14 +76,18 @@ def collect(folders, a):
             g.insert(0, 'image', name)
             g.insert(0, 'treatment', treatment)
             rows.append(g)
-            images.append(
-                {
-                    'treatment': treatment,
-                    'image': name,
-                    'n_cells': len(df),
-                    'n_stomatal_cells': len(cell_group),
-                }
-            )
+            row = {
+                'treatment': treatment,
+                'image': name,
+                'n_cells': len(df),
+                'n_stomatal_cells': len(cell_group),
+            }
+            for spec in a.count_class:
+                label, _, cls = spec.partition('=')
+                row[f'n_{label}'] = len(
+                    select_cells(df, a.class_col, cls.split(','))
+                )
+            images.append(row)
             store[(treatment, name)] = (session, labels, cell_group)
     groups = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     return groups, pd.DataFrame(images), store
@@ -94,6 +98,10 @@ def main():
     p.add_argument('folders', nargs='+', help='[name=]folder with the tables')
     p.add_argument('--class-col', default='predicted_class')
     p.add_argument('--stoma-class', nargs='+', default=['2'])
+    p.add_argument('--count-class', action='append', default=[], metavar='NAME=CLASS',
+                   help='also count the cells of another class per image, as column '
+                   'n_NAME (repeat the option), e.g. --count-class pavement=3 '
+                   '--count-class meristemoid=4')  # fmt: skip
     p.add_argument('--max-gap', type=float, default=18.0,
                    help='largest gap between cell edges inside one group, px')  # fmt: skip
     p.add_argument('--expected-area', type=float, default=sc.EXPECTED_AREA,
