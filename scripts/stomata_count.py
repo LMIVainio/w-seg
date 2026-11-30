@@ -7,8 +7,11 @@ For every <image>_morphology.csv (and its <image>_session.h5 with the labels):
 2. the area of one stoma is read from the main peak of the group areas of all
    images (or per treatment with --typical-by treatment, or given with
    --typical-area),
-3. every group counts as round(area / typical area) stomata; groups below
-   --min-frac of a stoma are fragments (0). Groups of two or more are flagged.
+3. every group is counted from its area relative to one stoma: below
+   --min-frac a fragment (0), up to --split-at one stoma (flagged 'large' from
+   1.4), from --split-at round(area / typical) stomata (flagged 'multiple').
+   A smooth, convex group (one big stoma) needs --smooth-split to count as
+   two.
 
     python scripts/stomata_count.py wt=/path/wt/wseg_batch 13_est=/path/13_est/wseg_batch \\
         --class-col predicted_class --stoma-class 2 --out results/stomata \\
@@ -69,7 +72,7 @@ def collect(folders, a):
                 continue
             ids = select_cells(df, a.class_col, a.stoma_class)['label_id']
             cell_group = sc.group_cells(labels, ids, a.max_gap)
-            g = sc.group_table(labels, cell_group)
+            g = sc.group_table(labels, cell_group, a.max_gap)
             g.insert(0, 'image', name)
             g.insert(0, 'treatment', treatment)
             rows.append(g)
@@ -101,6 +104,16 @@ def main():
     p.add_argument('--typical-by', choices=['all', 'treatment'], default='all')
     p.add_argument('--min-frac', type=float, default=0.5,
                    help='groups smaller than this share of a stoma are fragments')  # fmt: skip
+    p.add_argument('--split-at', type=float, default=1.8,
+                   help='area ratio (group / one stoma) from which a group may be '
+                   'two or more stomata (default 1.8; read it off the area '
+                   'histogram: the valley between the 1x and 2x bumps)')  # fmt: skip
+    p.add_argument('--smooth-solidity', type=float, default=0.92,
+                   help='solidity from which a group counts as a smooth blob, '
+                   'e.g. one large stoma (default 0.92)')  # fmt: skip
+    p.add_argument('--smooth-split', type=float, default=2.0,
+                   help='area ratio from which even a smooth blob counts as '
+                   'two or more stomata (default 2.0)')  # fmt: skip
     p.add_argument(
         '--sessions', default=None, help='default: the table folder'
     )
@@ -139,7 +152,9 @@ def main():
     parts = []
     for tr, g in groups.groupby('treatment', sort=False):
         t = typical['all' if a.typical_by == 'all' else tr]
-        c = sc.count_groups(g, t, a.min_frac)
+        c = sc.count_groups(
+            g, t, a.min_frac, a.split_at, a.smooth_solidity, a.smooth_split
+        )
         c['typical_area_px'] = t
         parts.append(c)
     groups = pd.concat(parts, ignore_index=True)
@@ -150,6 +165,7 @@ def main():
             n_stomata=('n_stomata', 'sum'),
             n_groups=('n_stomata', lambda s: int((s > 0).sum())),
             n_multiple=('flags', lambda s: int((s == 'multiple').sum())),
+            n_large=('flags', lambda s: int((s == 'large').sum())),
             n_fragments=('flags', lambda s: int((s == 'fragment').sum())),
             stomatal_area_px=('area_px', 'sum'),
             typical_area_px=('typical_area_px', 'first'),
@@ -157,9 +173,19 @@ def main():
         .reset_index()
     )
     per_image = images.merge(per_image, on=['treatment', 'image'], how='left')
-    for col in ('n_stomata', 'n_groups', 'n_multiple', 'n_fragments'):
+    for col in (
+        'n_stomata',
+        'n_groups',
+        'n_multiple',
+        'n_large',
+        'n_fragments',
+    ):
         per_image[col] = per_image[col].fillna(0).astype(int)
-    per_image['flags'] = np.where(per_image.n_multiple > 0, 'groups of 2+', '')
+    per_image['flags'] = np.where(
+        per_image.n_multiple > 0,
+        'groups of 2+',
+        np.where(per_image.n_large > 0, 'large groups', ''),
+    )
 
     summary = (
         per_image.groupby('treatment', sort=False)
@@ -182,9 +208,9 @@ def main():
     settings = pd.DataFrame(
         {
             'setting': ['class_col', 'stoma_class', 'max_gap_px', 'expected_area_px2',
-                        'typical_by', 'min_frac'] + [f'typical_area_{k}' for k in typical],
+                        'typical_by', 'min_frac', 'split_at', 'smooth_solidity', 'smooth_split'] + [f'typical_area_{k}' for k in typical],
             'value': [a.class_col, ' '.join(a.stoma_class), a.max_gap, a.expected_area,
-                      a.typical_by, a.min_frac] + list(typical.values()),
+                      a.typical_by, a.min_frac, a.split_at, a.smooth_solidity, a.smooth_split] + list(typical.values()),
         }
     ).astype(str)  # fmt: skip
     with pd.ExcelWriter(f'{out}.xlsx') as w:
@@ -259,11 +285,13 @@ def plot_image(name, image, labels, cell_group, g, path):
         txt = str(int(r.n_stomata)) if r['flags'] != 'fragment' else 'frag'
         if r['flags'] == 'multiple':
             txt += '!'
+        elif r['flags'] == 'large':
+            txt += '?'
         ax.text(r.centroid_x, r.centroid_y, txt, color='white', fontsize=11,
                 ha='center', va='center', weight='bold',
                 bbox={'fc': 'k', 'alpha': 0.5, 'pad': 1, 'lw': 0})  # fmt: skip
     ax.set_title(f'{name}: {int(g.n_stomata.sum())} stomata in {len(g)} groups '
-                 '(! = 2 or more, frag = fragment)', fontsize=8)  # fmt: skip
+                 '(! = 2 or more, ? = large single, frag = fragment)', fontsize=8)  # fmt: skip
     ax.axis('off')
     fig.tight_layout()
     fig.savefig(path, dpi=110)

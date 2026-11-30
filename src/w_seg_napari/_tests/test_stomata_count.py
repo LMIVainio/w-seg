@@ -2,7 +2,6 @@ import numpy as np
 import pytest
 
 from w_seg_napari._stomata_count import (
-    EXPECTED_AREA,
     count_groups,
     group_cells,
     group_table,
@@ -47,7 +46,7 @@ def test_table_typical_and_counts():
     g = group_cells(lab, [1, 2, 3, 4, 5, 6, 7], max_gap=20)
     t = group_table(lab, g)
     # areas: A 60*(40+32+17), B 60*100, C 60*200, fragment 100
-    typ = EXPECTED_AREA  # 6,000
+    typ = 5800
     by_area = count_groups(t, typ).sort_values('area_px')
     assert by_area.n_stomata.tolist() == [0, 1, 1, 2]
     assert by_area['flags'].tolist() == ['fragment', '', '', 'multiple']
@@ -61,3 +60,37 @@ def test_typical_area_finds_main_peak():
     typ = typical_area(np.concatenate([singles, pairs, frags]))
     assert typ == pytest.approx(5500, abs=275)
     assert typical_area([100, 200]) is None
+
+
+def test_large_single_stoma_is_not_split_but_a_lobed_pair_is():
+    import pandas as pd
+
+    g = pd.DataFrame(
+        {
+            'area_px': [3500, 6400, 6400, 7200, 8200],
+            # smooth big blob, lobed blob at 1.8x, smooth at 2.05x, ...
+            'solidity': [0.97, 0.97, 0.80, 0.97, 0.97],
+        }
+    )
+    c = count_groups(g, typical=3500, split_at=1.8)
+    # ratios: 1.0, 1.83, 1.83, 2.06, 2.34
+    assert c.n_stomata.tolist() == [1, 1, 2, 2, 2]
+    assert c['flags'].tolist() == [
+        '',
+        'large',
+        'multiple',
+        'multiple',
+        'multiple',
+    ]
+    # without solidity only the area decides
+    c2 = count_groups(g[['area_px']], typical=3500, split_at=1.8)
+    assert c2.n_stomata.tolist() == [1, 2, 2, 2, 2]
+
+
+def test_group_table_has_shape_columns():
+    lab = _scene()
+    g = group_cells(lab, [1, 2, 3, 4], max_gap=20)
+    t = group_table(lab, g, max_gap=20)
+    assert {'solidity', 'axis_ratio'} <= set(t.columns)
+    # a smooth rectangle (cell 4) and the fragmented stoma with gaps closed
+    assert (t.solidity > 0.9).all()

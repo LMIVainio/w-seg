@@ -8,9 +8,11 @@ stomatal. Counting cells then over-counts. Here
    (`group_cells`: single linkage, so fragments of one stoma end up together),
 2. the typical area of one stoma is read from the main peak of the group areas
    of all images (`typical_area`),
-3. every group is counted as round(area / typical area) stomata
-   (`count_groups`); groups far below one stoma are fragments (0), groups of
-   two or more are flagged.
+3. every group is counted from its area relative to one stoma
+   (`count_groups`): below `min_frac` a fragment (0), up to `split_at` times a
+   stoma one stoma, from there round(area / typical) stomata. A big group
+   with a smooth, convex shape (one large stoma) needs a full 2x to count as
+   two (`smooth_split`); large single stomata are flagged 'large'.
 """
 
 import numpy as np
@@ -50,9 +52,31 @@ def _axis(rp, which):
     return new if new is not None else getattr(rp, f'{which}_axis_length')
 
 
-def group_table(labels, cell_to_group):
+def _filled_shape(mask, radius):
+    """(solidity, major / minor axis) of a group mask with the gaps closed."""
+    from skimage.measure import regionprops
+
+    pad = radius + 2
+    m = np.pad(np.asarray(mask, dtype=bool), pad)
+    if radius > 0:
+        yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+        m = ndi.binary_closing(m, structure=(xx**2 + yy**2) <= radius**2)
+    m = ndi.binary_fill_holes(m)
+    props = regionprops(m.astype(np.uint8))
+    if not props:
+        return np.nan, np.nan
+    rp = max(props, key=lambda q: q.area)
+    minor = _axis(rp, 'minor')
+    ratio = _axis(rp, 'major') / minor if minor > 0 else np.nan
+    return float(rp.solidity), float(ratio)
+
+
+def group_table(labels, cell_to_group, max_gap=0):
     """One row per group: n_cells, area_px (of the cells only, not the gaps),
-    centroid_y/x, major/minor axis length (px)."""
+    centroid_y/x, major/minor axis length (px) and, of the group with the
+    gaps between its cells closed (`max_gap`), solidity (area / convex hull
+    area: 1 for a smooth blob, lower for lobed or staggered shapes) and
+    axis_ratio (major / minor)."""
     from skimage.measure import regionprops
 
     labels = np.asarray(labels)
@@ -60,7 +84,7 @@ def group_table(labels, cell_to_group):
         return pd.DataFrame(
             columns=[
                 'group', 'n_cells', 'area_px', 'centroid_y', 'centroid_x',
-                'major_axis_px', 'minor_axis_px',
+                'major_axis_px', 'minor_axis_px', 'solidity', 'axis_ratio',
             ]
         )  # fmt: skip
     lut = np.zeros(int(labels.max()) + 1, dtype=np.int32)
@@ -70,7 +94,9 @@ def group_table(labels, cell_to_group):
     group_img = lut[labels]
     n_cells = pd.Series(cell_to_group).value_counts()
     rows = []
+    r = int(np.ceil(max_gap / 2.0))
     for rp in regionprops(group_img):
+        solidity, axis_ratio = _filled_shape(rp.image, r)
         y, x = rp.centroid
         rows.append(
             {
@@ -81,6 +107,8 @@ def group_table(labels, cell_to_group):
                 'centroid_x': float(x),
                 'major_axis_px': float(_axis(rp, 'major')),
                 'minor_axis_px': float(_axis(rp, 'minor')),
+                'solidity': solidity,
+                'axis_ratio': axis_ratio,
             }
         )
     return pd.DataFrame(rows)
@@ -103,19 +131,41 @@ def typical_area(
     return float(np.exp(grid[np.argmax(kde(grid))]))
 
 
-def count_groups(groups, typical, min_frac=0.5):
-    """Adds n_stomata and flags to the group table: round(area / typical),
-    0 for groups smaller than `min_frac` of a stoma (fragments), flags
-    'fragment' / 'multiple'."""
+def count_groups(
+    groups,
+    typical,
+    min_frac=0.5,
+    split_at=1.8,
+    smooth_solidity=0.92,
+    smooth_split=2.0,
+    large_at=1.4,
+):
+    """Adds area_ratio, n_stomata and flags to the group table.
+
+    ratio = area / typical area of one stoma.
+    - ratio < min_frac: a fragment, 0 stomata ('fragment').
+    - ratio < split_at: one stoma ('large' from `large_at`, to look at).
+    - ratio >= split_at: round(ratio) stomata (at least 2, 'multiple') unless
+      the group is a smooth blob (solidity >= smooth_solidity, as one big
+      stoma is): then it needs ratio >= smooth_split.
+    """
     g = groups.copy()
-    ratio = g['area_px'] / typical
+    ratio = (g['area_px'] / typical).to_numpy()
+    solidity = (
+        g['solidity'].to_numpy(dtype=float)
+        if 'solidity' in g.columns
+        else np.full(len(g), np.nan)
+    )
+    smooth = np.nan_to_num(solidity, nan=0.0) >= smooth_solidity
+    multiple = (ratio >= split_at) & ~(smooth & (ratio < smooth_split))
+    n = np.ones(len(g), dtype=int)
+    n[multiple] = np.maximum(np.rint(ratio[multiple]), 2).astype(int)
+    n[ratio < min_frac] = 0
     g['area_ratio'] = ratio
-    n = np.maximum(np.rint(ratio), 1).astype(int)
-    n[ratio.to_numpy() < min_frac] = 0
     g['n_stomata'] = n
-    g['flags'] = np.where(
-        g['n_stomata'] == 0,
-        'fragment',
-        np.where(g['n_stomata'] > 1, 'multiple', ''),
+    g['flags'] = np.select(
+        [n == 0, n > 1, (n == 1) & (ratio >= large_at)],
+        ['fragment', 'multiple', 'large'],
+        default='',
     )
     return g
