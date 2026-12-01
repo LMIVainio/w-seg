@@ -807,7 +807,11 @@ class SuperpixelWidget(QGroupBox):
                 felz_signal=_data(self.felz_signal),
                 smutex_sem=_data(self.smutex_signal),
                 mutex_sem=_data(self.mutex_signal),
-                seed_data=self._seed_data(image_name),
+                seed_data=(
+                    self._seed_data(image_name)
+                    if params['algo_name'] == SKELETON_ALGO
+                    else None
+                ),
                 **geo_args,
             )
         except ValueError as e:

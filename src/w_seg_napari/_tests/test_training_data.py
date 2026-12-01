@@ -81,3 +81,27 @@ def test_saved_stack_is_memory_mappable(tmp_path):
     )
     save_training_stack(tmp_path / 'm.tif', st)
     assert tifffile.memmap(tmp_path / 'm.tif').shape == (5, 4, 4)
+
+
+def test_wall_from_label_value_and_remove_it():
+    img = np.zeros((4, 6, 3), np.uint8)
+    lab = np.zeros((4, 6), np.int32)
+    lab[:, 2] = 1  # drawn wall
+    lab[:, :2] = 5
+    lab[:, 3:] = 7
+    st = build_training_stack(img, None, lab, wall_label=1, remove_labels=[1])
+    assert st[3].sum() == 4 and st[3][:, 2].all()
+    assert not (st[4] == 1).any() and not st[4][:, 2].any()
+    assert set(np.unique(st[4])) == {0, 5, 7}
+
+
+def test_remove_labels_without_wall_label_and_errors():
+    img = np.zeros((4, 4, 3), np.uint8)
+    sem = np.zeros((4, 4), np.float32)
+    lab = np.array([[1, 2, 3, 3]] * 4)
+    st = build_training_stack(img, sem, lab, remove_labels=[1, 3])
+    assert set(np.unique(st[4])) == {0, 2}
+    with pytest.raises(ValueError):
+        build_training_stack(img, None, lab)  # no wall source
+    with pytest.raises(ValueError):
+        build_training_stack(img, None, lab, wall_label=9)  # label absent

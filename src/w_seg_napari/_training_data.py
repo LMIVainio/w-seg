@@ -54,8 +54,17 @@ def build_training_stack(
     threshold=0.5,
     mask_labels=False,
     split_label=0,
+    wall_label=0,
+    remove_labels=(),
 ):
     """Stack image (3 ch), wall mask and labels into a (5, H, W) array.
+
+    wall_label: take the wall mask from the labels themselves: every pixel
+    with this label value is wall (1), and `semantic` is not used (it may be
+    None). 0 = off, the wall comes from `semantic`.
+    remove_labels: label values to delete from the labels channel (set to 0),
+    for example the value that was only used to draw the walls. Applied after
+    the wall mask is taken and before the other label steps.
 
     split_label: a label value shared by many cells (for example 1 for
     'not curated yet'); every separate region of it gets its own id, so the
@@ -64,12 +73,24 @@ def build_training_stack(
     pixels become 0 (cells keep their ids, background keeps its label).
     """
     rgb = as_rgb_hwc(image)
-    wall = wall_mask(semantic, threshold)
     lab = np.squeeze(np.asarray(labels))
     if lab.ndim != 2:
         raise ValueError(f'Labels layer must be 2D, got shape {lab.shape}.')
     if lab.min() < 0:
         raise ValueError('Labels contain negative values.')
+    if wall_label:
+        wall = (lab == wall_label).astype(np.uint8)
+        if not wall.any():
+            raise ValueError(
+                f'No pixel has label {wall_label}, so there is no wall.'
+            )
+    else:
+        if semantic is None:
+            raise ValueError('Pick a semantic (wall) layer.')
+        wall = wall_mask(semantic, threshold)
+    remove = [int(v) for v in remove_labels or () if int(v) != 0]
+    if remove:
+        lab = np.where(np.isin(lab, remove), 0, lab)
     shapes = {rgb.shape[:2], wall.shape, lab.shape}
     if len(shapes) != 1:
         raise ValueError(

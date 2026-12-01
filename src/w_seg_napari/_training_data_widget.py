@@ -10,6 +10,7 @@ from qtpy.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -18,6 +19,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from w_seg_napari._class_copy import parse_class_list
 from w_seg_napari._training_data import (
     build_training_stack,
     save_training_stack,
@@ -60,6 +62,20 @@ class TrainingDataWidget(QGroupBox):
             'If many cells share one label (for example 1 = not curated yet), '
             'give each separate region of that label its own id. 0 = off.'
         )
+        self.wall_label_spin = QSpinBox()
+        self.wall_label_spin.setRange(0, 1_000_000)
+        self.wall_label_spin.setToolTip(
+            'Use the walls you drew in the Labels layer: every pixel with '
+            'this label value becomes the wall mask, and the semantic layer '
+            'is not needed. 0 = off, the wall comes from the semantic layer.'
+        )
+        self.remove_edit = QLineEdit()
+        self.remove_edit.setPlaceholderText('e.g. 1  or  1, 2')
+        self.remove_edit.setToolTip(
+            'Label values to delete from the saved labels (set to 0). Use it '
+            'for the value that was only drawn as the wall, so the labels '
+            'channel holds only cells. Empty = remove nothing.'
+        )
         self.btn_save = QPushButton('Save 5-channel training tif...')
         self.btn_save.clicked.connect(self._on_save)
         self.info = QLabel(
@@ -72,6 +88,8 @@ class TrainingDataWidget(QGroupBox):
         form.addRow('Labels:', self.labels_combo)
         form.addRow('Wall threshold:', self.threshold_spin)
         form.addRow(self.mask_cb)
+        form.addRow('Wall = label value (0 = off):', self.wall_label_spin)
+        form.addRow('Remove label values:', self.remove_edit)
         form.addRow('Split shared label (0 = off):', self.split_spin)
         form.addRow(self.info)
         form.addRow(self.btn_save)
@@ -180,21 +198,26 @@ class TrainingDataWidget(QGroupBox):
         sig = self.signal_combo.currentData()
         sem = self.semantic_combo.currentData()
         lab = self.labels_combo.currentData()
-        if sig is None or sem is None or lab is None:
+        wall_label = self.wall_label_spin.value()
+        if sig is None or lab is None or (sem is None and not wall_label):
             QMessageBox.warning(
                 self,
                 'Training data',
-                'Pick a signal, semantic and labels layer.',
+                'Pick a signal and labels layer, and a semantic layer (or '
+                'set "Wall = label value").',
             )
             return
         try:
+            remove = parse_class_list(self.remove_edit.text()) or ()
             stack = build_training_stack(
                 sig.data,
-                sem.data,
+                None if wall_label or sem is None else sem.data,
                 lab.data,
                 self.threshold_spin.value(),
-                mask_labels=self.mask_cb.isChecked(),
+                mask_labels=self.mask_cb.isChecked() and not wall_label,
                 split_label=self.split_spin.value(),
+                wall_label=wall_label,
+                remove_labels=sorted(remove),
             )
         except (ValueError, TypeError) as e:
             QMessageBox.warning(self, 'Training data', str(e))
