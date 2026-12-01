@@ -12,6 +12,7 @@ from w_seg_napari._curation_ops import (
     inherit_parent_labels,
     merge_label_groups,
 )
+from w_seg_napari._label_inflate import grow_labels, shrink_labels, update_wall
 
 ONLY_A = 'Layer A only (threshold one layer)'
 
@@ -675,4 +676,146 @@ def create_border_merge_widget(viewer: napari.Viewer):
             viewer.layers.remove(PREVIEW_NAME)
         viewer.status = f'[w-seg] Merged: {summary}'
 
+    return widget
+
+
+INFLATE = 'Inflate (grow cells)'
+ERODE = 'Erode (shrink cells)'
+
+
+def _put_layer(viewer, name, data, like, kind):
+    """Update the layer called ``name`` or add it (never touches ``like``)."""
+    if name in viewer.layers:
+        layer = viewer.layers[name]
+        layer.data = data
+        layer.scale = like.scale
+        layer.translate = like.translate
+        layer.refresh()
+        return layer
+    if kind == 'labels':
+        return viewer.add_labels(
+            data, name=name, scale=like.scale, translate=like.translate
+        )
+    return viewer.add_image(
+        data,
+        name=name,
+        scale=like.scale,
+        translate=like.translate,
+        colormap=like.colormap.name,
+        contrast_limits=like.contrast_limits,
+    )
+
+
+def create_inflate_widget(viewer: napari.Viewer):
+    """Grow or shrink cell labels by a few pixels; the wall follows."""
+
+    @magicgui(
+        call_button='Create new layers',
+        labels_layer={'label': 'Labels layer'},
+        mode={
+            'label': 'Mode',
+            'choices': [INFLATE, ERODE],
+            'tooltip': (
+                'Inflate: every cell grows into the wall next to it, so the '
+                'walls get thinner. Erode: every cell shrinks, so the walls '
+                'get thicker. The original layers are never changed: the '
+                'result goes into new layers.'
+            ),
+        },
+        pixels={
+            'label': 'Pixels',
+            'min': 1,
+            'max': 50,
+            'tooltip': 'How many pixels every cell grows or shrinks.',
+        },
+        min_wall={
+            'label': 'Keep wall (px)',
+            'min': 1,
+            'max': 10,
+            'tooltip': (
+                'Inflate only: at least this many wall pixels always stay '
+                'between two different cells, so cells never touch and the '
+                'wall never disappears. A wall of 3 px between two cells '
+                'becomes 1 px after inflating by 1 px.'
+            ),
+        },
+        wall_layer={
+            'label': 'Wall layer (optional)',
+            'nullable': True,
+            'tooltip': (
+                'A wall mask or wall prediction (an image layer of the same '
+                'size). It gets a new layer with the same change: pixels the '
+                'cells grew into become 0, pixels the cells gave up become '
+                '1 (wall). Leave empty to change only the labels.'
+            ),
+        },
+    )
+    def widget(
+        labels_layer: napari.layers.Labels = None,
+        mode: str = INFLATE,
+        pixels: int = 1,
+        min_wall: int = 1,
+        wall_layer: napari.layers.Image = None,
+    ):
+        if labels_layer is None:
+            return
+        old = np.asarray(labels_layer.data)
+        if old.ndim != 2:
+            show_warning('This tool works on 2D label images.')
+            return
+        if wall_layer is not None and np.squeeze(wall_layer.data).shape != (
+            old.shape
+        ):
+            show_warning(
+                f'The wall layer {np.squeeze(wall_layer.data).shape} and the '
+                f'labels {old.shape} differ in size.'
+            )
+            return
+        grow = mode == INFLATE
+        suffix = f'{"inflate" if grow else "erode"}{pixels}'
+        try:
+            new = (
+                grow_labels(old, pixels, min_wall)
+                if grow
+                else shrink_labels(old, pixels)
+            )
+        except ValueError as e:
+            show_warning(str(e))
+            return
+        _put_layer(
+            viewer,
+            f'{labels_layer.name}_{suffix}',
+            new,
+            labels_layer,
+            'labels',
+        )
+        if grow:
+            text = (
+                f'{int(((old == 0) & (new > 0)).sum())} wall pixels taken by '
+                f'cells; wall {100 * (old == 0).mean():.1f}% -> '
+                f'{100 * (new == 0).mean():.1f}% of the image.'
+            )
+        else:
+            lost = len(np.setdiff1d(np.unique(old), np.unique(new)))
+            text = (
+                f'{int(((old > 0) & (new == 0)).sum())} cell pixels turned '
+                f'into wall; {lost} cells vanished.'
+            )
+        if wall_layer is not None:
+            wall = update_wall(wall_layer.data, old, new)
+            _put_layer(
+                viewer,
+                f'{wall_layer.name}_{suffix}',
+                wall,
+                wall_layer,
+                'image',
+            )
+        viewer.status = f'[w-seg] {mode}: {text}'
+        show_info(f'{mode} by {pixels} px: {text}')
+
+    def _update_visibility(value=None):
+        widget.min_wall.visible = widget.mode.value == INFLATE
+
+    widget.mode.changed.connect(_update_visibility)
+    _update_visibility()
     return widget

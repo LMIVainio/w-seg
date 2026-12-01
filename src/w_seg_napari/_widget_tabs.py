@@ -24,6 +24,7 @@ from w_seg_napari._combine_layers_widget import (
     create_blend_widget,
     create_border_merge_widget,
     create_cleanup_widget,
+    create_inflate_widget,
     create_label_combine_widget,
 )
 from w_seg_napari._gasp_widget import GaspWidget
@@ -372,6 +373,7 @@ class Tab3Curation(QScrollArea):
         self.cleanup_widget = create_cleanup_widget(self.viewer)
         self.label_combine_widget = create_label_combine_widget(self.viewer)
         self.border_merge_widget = create_border_merge_widget(self.viewer)
+        self.inflate_widget = create_inflate_widget(self.viewer)
 
         layout.addWidget(self.curation_panel)
         self.review = ReviewFlaggedWidget(self.viewer)
@@ -386,6 +388,7 @@ class Tab3Curation(QScrollArea):
                 'Merge touching labels by border length',
                 self.border_merge_widget,
             ),
+            ('Inflate / erode labels', self.inflate_widget),
         ):
             box = QGroupBox(title)
             box_layout = QVBoxLayout(box)
@@ -404,6 +407,7 @@ class Tab3Curation(QScrollArea):
             self.cleanup_widget,
             self.label_combine_widget,
             self.border_merge_widget,
+            self.inflate_widget,
         ):
             for name in (
                 'layer_a',
@@ -412,6 +416,7 @@ class Tab3Curation(QScrollArea):
                 'child_layer',
                 'parent_layer',
                 'labels_layer',
+                'wall_layer',
             ):
                 if hasattr(tool, name):
                     getattr(tool, name).reset_choices()
