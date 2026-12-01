@@ -281,6 +281,39 @@ class TrainWidget(QGroupBox):
             'in a wall. Try 1-2. 0 = off.',
             maximum=20.0,
         )
+        self.alpha_spin = loss_spin(
+            0.3,
+            'Tversky alpha = penalty for FALSE WALL pixels (the model says '
+            'wall, the truth is not). Raise it for thinner, cleaner walls; '
+            'lower it for thicker walls. Default 0.3. Keep alpha + beta '
+            'close to 1.',
+            maximum=1.0,
+        )
+        self.alpha_spin.setSingleStep(0.05)
+        self.beta_spin = loss_spin(
+            0.7,
+            'Tversky beta = penalty for MISSED wall pixels (the truth is '
+            'wall, the model says not): gaps and walls that are too thin. '
+            'When beta is higher than alpha the model prefers to over-draw '
+            'walls (thicker, fewer gaps). Default 0.7. alpha = beta = 0.5 '
+            'weighs both mistakes equally (plain Dice). Lower beta at the '
+            'end of training if the walls are too thick.',
+            maximum=1.0,
+        )
+        self.beta_spin.setSingleStep(0.05)
+        self.sigma_spin = loss_spin(
+            5.0,
+            'Sigma = width (px) of the high-weight band around the walls in '
+            'the loss. Pixel weight = 10 * exp(-d^2 / (2 * sigma^2)), d = '
+            'distance to the nearest wall pixel. Large: mistakes up to a '
+            'few px from a wall all count fully (fast to find the walls). '
+            'Small: the weight falls off quickly next to a wall, so an extra '
+            'wall pixel beside it costs less and walls can get thicker. '
+            'Default 5. Used for training only; the validation set keeps 5.',
+            maximum=50.0,
+        )
+        self.sigma_spin.setSingleStep(0.5)
+        self.sigma_spin.setMinimum(0.5)
         adv_form.addRow('Learning rate:', self.lr_spin)
         adv_form.addRow('Warm-up steps:', self.warmup_spin)
         adv_form.addRow('Validation crops:', self.val_samples_spin)
@@ -295,6 +328,9 @@ class TrainWidget(QGroupBox):
         adv_form.addRow('Dot penalty:', self.dot_spin)
         adv_form.addRow('Skeleton-on-wall penalty:', self.cross_spin)
         adv_form.addRow('Wall centre-line weight:', self.skel_boost_spin)
+        adv_form.addRow('Tversky alpha (false walls):', self.alpha_spin)
+        adv_form.addRow('Tversky beta (missed walls):', self.beta_spin)
+        adv_form.addRow('Wall weight sigma (px):', self.sigma_spin)
         adv.addRow(self.adv_body)
         self.adv_box.setLayout(adv)
         self.adv_body.setVisible(False)
@@ -430,6 +466,9 @@ class TrainWidget(QGroupBox):
             'w_dot': self.dot_spin.value(),
             'w_cross': self.cross_spin.value(),
             'skel_boost': self.skel_boost_spin.value(),
+            'ftl_alpha': self.alpha_spin.value(),
+            'ftl_beta': self.beta_spin.value(),
+            'edt_sigma': self.sigma_spin.value(),
         }
 
     def _update_batch_widgets(self, _checked=None):

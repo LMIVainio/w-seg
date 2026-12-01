@@ -162,6 +162,27 @@ def parse_args(argv=None):
         'wall); training data only; 0 switches it off',
     )
     p.add_argument(
+        '--ftl-alpha',
+        type=float,
+        default=0.3,
+        help='Tversky alpha: penalty for false wall pixels (false positives); '
+        'raise it for thinner walls',
+    )
+    p.add_argument(
+        '--ftl-beta',
+        type=float,
+        default=0.7,
+        help='Tversky beta: penalty for missed wall pixels (false negatives); '
+        'beta > alpha favours recall and thicker walls',
+    )
+    p.add_argument(
+        '--edt-sigma',
+        type=float,
+        default=5.0,
+        help='width in px of the high-weight band around the walls in the '
+        'training loss weight map (the validation set keeps the default)',
+    )
+    p.add_argument(
         '--dot-radius',
         type=int,
         default=2,
@@ -436,7 +457,7 @@ def main(argv=None):
     elif args.input_stem > 0:
         model = add_input_stem(model, args.input_stem)
         cfg['architecture']['input_stem'] = int(args.input_stem)
-    ftl = WeightedFocalTverskyLoss()
+    ftl = WeightedFocalTverskyLoss(alpha=args.ftl_alpha, beta=args.ftl_beta)
     loss_kw = {
         'aff_floor': args.aff_floor,
         'w_interior': args.w_interior,
@@ -471,6 +492,7 @@ def main(argv=None):
         scale_range=tuple(args.zoom),
         photometric_strength=args.aug,
         skel_boost=args.skel_boost,
+        sigma=args.edt_sigma,
         **common,
     )
     val_ds = LargeTiffCellDataset(

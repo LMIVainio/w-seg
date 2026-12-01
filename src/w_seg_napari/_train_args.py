@@ -45,6 +45,9 @@ def build_args(p):
         ('w_dot', '--w-dot'),
         ('w_cross', '--w-cross'),
         ('skel_boost', '--skel-boost'),
+        ('ftl_alpha', '--ftl-alpha'),
+        ('ftl_beta', '--ftl-beta'),
+        ('edt_sigma', '--edt-sigma'),
     ):
         if p.get(key) is not None:
             args += [flag, str(p[key])]

@@ -151,3 +151,18 @@ def test_yolo_args_and_unique_bundle_dir(tmp_path):
     (tmp_path / 'm').mkdir()
     (tmp_path / 'm_2').mkdir()
     assert unique_bundle_dir(tmp_path, 'm') == tmp_path / 'm_3'
+
+
+def test_tversky_and_sigma_are_passed_on():
+    p = {
+        'train_dir': 'T', 'val_dir': 'V', 'out_root': 'O', 'name': 'n',
+        'stop_file': 'S', 'steps': 10, 'batch_size': 2, 'eval_every': 5,
+        'lr': 0.001, 'warmup': 1, 'val_samples': 8, 'ranges': [6, 32],
+        'zoom': (0.5, 1.5), 'tissue_bias': 0.7, 'workers': 0, 'seed': 0,
+    }  # fmt: skip
+    a = build_args(p)
+    assert '--ftl-alpha' not in a and '--edt-sigma' not in a
+    a = build_args({**p, 'ftl_alpha': 0.5, 'ftl_beta': 0.5, 'edt_sigma': 8.0})
+    assert a[a.index('--ftl-alpha') + 1] == '0.5'
+    assert a[a.index('--ftl-beta') + 1] == '0.5'
+    assert a[a.index('--edt-sigma') + 1] == '8.0'
