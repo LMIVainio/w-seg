@@ -69,6 +69,12 @@ class TrainingDataWidget(QGroupBox):
             'this label value becomes the wall mask, and the semantic layer '
             'is not needed. 0 = off, the wall comes from the semantic layer.'
         )
+        self.thin_cb = QCheckBox('Thin the wall to a 1-pixel skeleton')
+        self.thin_cb.setToolTip(
+            'Skeletonizes the saved wall mask, so every wall is one pixel '
+            'wide. "Cut walls out of the labels" still uses the full-width '
+            'wall.'
+        )
         self.remove_edit = QLineEdit()
         self.remove_edit.setPlaceholderText('e.g. 1  or  1, 2')
         self.remove_edit.setToolTip(
@@ -90,6 +96,7 @@ class TrainingDataWidget(QGroupBox):
         form.addRow(self.mask_cb)
         form.addRow('Wall = label value (0 = off):', self.wall_label_spin)
         form.addRow('Remove label values:', self.remove_edit)
+        form.addRow(self.thin_cb)
         form.addRow('Split shared label (0 = off):', self.split_spin)
         form.addRow(self.info)
         form.addRow(self.btn_save)
@@ -218,6 +225,7 @@ class TrainingDataWidget(QGroupBox):
                 split_label=self.split_spin.value(),
                 wall_label=wall_label,
                 remove_labels=sorted(remove),
+                thin_wall=self.thin_cb.isChecked(),
             )
         except (ValueError, TypeError) as e:
             QMessageBox.warning(self, 'Training data', str(e))

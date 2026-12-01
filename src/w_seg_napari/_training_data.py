@@ -56,6 +56,7 @@ def build_training_stack(
     split_label=0,
     wall_label=0,
     remove_labels=(),
+    thin_wall=False,
 ):
     """Stack image (3 ch), wall mask and labels into a (5, H, W) array.
 
@@ -65,6 +66,8 @@ def build_training_stack(
     remove_labels: label values to delete from the labels channel (set to 0),
     for example the value that was only used to draw the walls. Applied after
     the wall mask is taken and before the other label steps.
+    thin_wall: reduce the wall channel to a one-pixel skeleton. It is done
+    last, so mask_labels still cuts out the full-thickness wall.
 
     split_label: a label value shared by many cells (for example 1 for
     'not curated yet'); every separate region of it gets its own id, so the
@@ -101,6 +104,10 @@ def build_training_stack(
         lab = np.where(wall > 0, 0, lab)
     if split_label:
         lab = split_shared_label(lab, split_label)
+    if thin_wall and wall.any():
+        from skimage.morphology import skeletonize
+
+        wall = skeletonize(wall > 0).astype(np.uint8)
     top = int(lab.max())
     if rgb.dtype.kind == 'f':
         if top >= MAX_EXACT_FLOAT_LABEL:

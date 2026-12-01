@@ -105,3 +105,18 @@ def test_remove_labels_without_wall_label_and_errors():
         build_training_stack(img, None, lab)  # no wall source
     with pytest.raises(ValueError):
         build_training_stack(img, None, lab, wall_label=9)  # label absent
+
+
+def test_thin_wall_makes_one_pixel_lines_but_cuts_with_full_wall():
+    img = np.zeros((9, 9, 3), np.uint8)
+    lab = np.full((9, 9), 5, np.int32)
+    lab[:, 3:6] = 1  # a 3 px wide drawn wall
+    st = build_training_stack(img, None, lab, wall_label=1, thin_wall=True)
+    assert st[3].sum() > 0 and st[3].sum() <= 9 * 2
+    assert st[3][:, 3:6].sum(axis=1).max() == 1  # one pixel per row
+    st = build_training_stack(img, None, lab, remove_labels=[1], wall_label=1)
+    thick = st[3].sum()
+    assert thick == 27
+    sem = (lab == 1).astype(np.float32)
+    cut = build_training_stack(img, sem, lab, mask_labels=True, thin_wall=True)
+    assert (cut[4][:, 3:6] == 0).all() and cut[3].sum() < thick
