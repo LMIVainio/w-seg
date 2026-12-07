@@ -39,6 +39,12 @@ from skimage.segmentation import (
     relabel_sequential,
 )
 
+from w_seg_napari._busy import (
+    busy_handler,
+    clear_busy,
+    register_heavy,
+    set_busy,
+)
 from w_seg_napari._geometry import (
     label_frame_to_image_pixels,
     spatial_shape,
@@ -1491,6 +1497,7 @@ class MorphologyWidget(QWidget):
             self._enable_center_point_picking
         )
         self.run_btn.clicked.connect(self._on_measure_clicked)
+        register_heavy(self.run_btn)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         self.vis_btn.clicked.connect(self._on_visualize_clicked)
         self.draw_rays_btn.clicked.connect(self._on_draw_rays_clicked)
@@ -1613,8 +1620,7 @@ class MorphologyWidget(QWidget):
         self._current_worker.errored.connect(self._on_worker_errored)
 
         # 5. Update Qt UI Controls
-        self.run_btn.setEnabled(False)
-        self.run_btn.setText('Measuring...')
+        set_busy(self.run_btn, 'Measuring...')
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setText('Cancel Measurement')
 
@@ -1698,6 +1704,7 @@ class MorphologyWidget(QWidget):
     def _on_worker_finished(self):
         """Resets buttons and progress UI when worker finishes normally or aborts."""
         self._current_worker = None
+        clear_busy(self.run_btn)
         self.run_btn.setEnabled(True)
         self.run_btn.setText('Measure Cell Walls & Morphology')
         self.cancel_btn.setEnabled(False)
@@ -1711,6 +1718,7 @@ class MorphologyWidget(QWidget):
         print(f'[w-seg] Worker error occurred: {exc}')
         self._on_worker_finished()
 
+    @busy_handler('vis_btn', 'Visualizing...', lock=False)
     def _on_visualize_clicked(self):
         """Maps quantitative cell feature values onto a copy of the Labels layer using a custom colormap."""
         lbl_layer = self.labels_combo.currentData()

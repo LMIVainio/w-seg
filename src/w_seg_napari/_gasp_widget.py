@@ -12,6 +12,7 @@ from qtpy.QtWidgets import (
 )
 
 from w_seg_napari._affinity import find_sources, gasp_inputs, gather
+from w_seg_napari._busy import busy_handler, register_heavy
 
 
 class GaspWidget(QGroupBox):
@@ -97,6 +98,7 @@ class GaspWidget(QGroupBox):
             'font-weight: bold; background-color: #2b5b84; color: white; padding: 6px;'
         )
         self.btn_run.clicked.connect(self._on_run_clicked)
+        register_heavy(self.btn_run)
 
         main_layout.addLayout(form_layout)
         main_layout.addWidget(self.btn_run)
@@ -145,6 +147,7 @@ class GaspWidget(QGroupBox):
 
         _update_combo(self.combo_superpixel, napari.layers.Labels)
 
+    @busy_handler('btn_run', 'Running GASP...')
     def _on_run_clicked(self):
         """Executes the GaspFromAffinities pipeline and posts the output layer."""
         source = self.combo_aff.currentData()

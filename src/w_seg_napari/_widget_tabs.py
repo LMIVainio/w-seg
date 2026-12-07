@@ -19,6 +19,7 @@ from qtpy.QtWidgets import (
 
 import w_seg_napari._wsegutils as w
 from w_seg_napari._batch_widget import BatchTabWidget
+from w_seg_napari._busy import busy_handler, register_heavy
 from w_seg_napari._cell_classification_widget import CellClassificationWidget
 from w_seg_napari._combine_layers_widget import (
     create_blend_widget,
@@ -117,6 +118,7 @@ class Tab1Pipeline(QScrollArea):
         )
 
         self.btn_reload.clicked.connect(self._on_reload_clicked)
+        register_heavy(self.btn_reload)
 
         layout.addWidget(QLabel('Model:'))
         layout.addWidget(self.combo_weights)
@@ -217,6 +219,7 @@ class Tab1Pipeline(QScrollArea):
             'training. Select a model and reload it afterwards.'
         )
 
+    @busy_handler('btn_reload', 'Loading model...')
     def _on_reload_clicked(self):
         selected_weight_identifier = (
             self.combo_weights.currentData()

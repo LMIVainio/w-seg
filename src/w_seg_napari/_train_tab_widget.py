@@ -33,6 +33,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from w_seg_napari._busy import clear_busy, set_busy
 from w_seg_napari._train_args import (
     build_args,
     count_tifs,
@@ -487,6 +488,10 @@ class TrainWidget(QGroupBox):
             )
 
     def _set_running(self, running):
+        if running:
+            set_busy(self.btn_start, 'Training...', lock=False)
+        else:
+            clear_busy(self.btn_start)
         self.btn_start.setEnabled(not running)
         self.btn_stop.setEnabled(running)
         for w in (

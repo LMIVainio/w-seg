@@ -27,6 +27,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 
 import w_seg_napari._wsegutils as w
+from w_seg_napari._busy import busy, busy_handler, register_heavy
 from w_seg_napari._class_copy import copy_classes, parse_class_list
 from w_seg_napari._classifiers import SUPPORTED_CLASSIFIERS
 
@@ -561,6 +562,7 @@ class CellClassificationWidget(QWidget):
         self.btn_predict.setEnabled(False)
         self.btn_predict.setStyleSheet('font-weight: bold; padding: 6px;')
         self.btn_predict.clicked.connect(self._on_predict_classes)
+        register_heavy(self.btn_train, self.btn_predict)
         layout.addWidget(self.btn_predict)
 
         # --- 7. Save Analytics ---
@@ -830,6 +832,7 @@ class CellClassificationWidget(QWidget):
             if i >= 0:
                 self.combo_train_layer.setCurrentIndex(i)
 
+    @busy_handler('btn_train', 'Training...')
     def _on_train_model(self):
         train_layer = self.combo_train_layer.currentData()
         if (
@@ -918,6 +921,7 @@ class CellClassificationWidget(QWidget):
         except (OSError, RuntimeError, ValueError, TypeError) as e:
             QMessageBox.critical(self, 'Training Error', str(e))
 
+    @busy_handler('btn_predict', 'Predicting classes...')
     def _on_predict_classes(self):
         if not self.clf_manager.is_trained:
             QMessageBox.warning(
@@ -1201,7 +1205,8 @@ class CellClassificationWidget(QWidget):
             return
 
         try:
-            self.export_analytics_data(filepath)
+            with busy(self.btn_export_data, 'Exporting...', lock=False):
+                self.export_analytics_data(filepath)
             QMessageBox.information(
                 self,
                 'Export Successful',
@@ -1305,7 +1310,8 @@ class CellClassificationWidget(QWidget):
             if not dirpath:
                 return
 
-            exported_count = self.export_to_tiff_dir(dirpath)
+            with busy(self.btn_export_layers, 'Exporting...', lock=False):
+                exported_count = self.export_to_tiff_dir(dirpath)
             QMessageBox.information(
                 self,
                 'Export Successful',

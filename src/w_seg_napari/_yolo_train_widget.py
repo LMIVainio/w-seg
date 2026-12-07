@@ -34,6 +34,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from w_seg_napari._busy import clear_busy, set_busy
 from w_seg_napari._model_config import DEFAULT_YOLO_CROP
 from w_seg_napari._train_args import (
     build_yolo_args,
@@ -455,6 +456,10 @@ class YoloTrainWidget(QGroupBox):
             self.labels_combo, self.class_combo,
         ):  # fmt: skip
             w.setEnabled(not running)
+        if running:
+            set_busy(self.btn_start, 'Training...', lock=False)
+        else:
+            clear_busy(self.btn_start)
         self.btn_start.setEnabled(not running)
         self.btn_stop.setEnabled(running and self.process is not None)
         if self.peer is not None:

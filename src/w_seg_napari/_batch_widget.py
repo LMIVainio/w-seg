@@ -44,6 +44,7 @@ from w_seg_napari._batch_settings import (
     model_differences,
     settings_document,
 )
+from w_seg_napari._busy import busy, busy_handler, clear_busy, set_busy
 from w_seg_napari._session_io import CORRECTED, has_dataset
 
 
@@ -796,6 +797,7 @@ class BatchTabWidget(QWidget):
             self.summary_dir = Path(d)
             self._update_summary_label()
 
+    @busy_handler('btn_make_summary', 'Making summary...', lock=False)
     def _make_summary(self, quiet=False):
         if not self.folders:
             return
@@ -1015,7 +1017,7 @@ class BatchTabWidget(QWidget):
 
         largest = bool(self.combo_pieces.currentData())
         files, sel, out = list(self.files), self.selected_dir, self._out_dir()
-        self.btn_suggest.setEnabled(False)
+        set_busy(self.btn_suggest, 'Suggesting regions...', lock=False)
         self.stats = {'pieces': 0, 'multi': 0, 'none': 0}
 
         @thread_worker
@@ -1062,7 +1064,7 @@ class BatchTabWidget(QWidget):
         worker.yielded.connect(_on_event)
         worker.returned.connect(_on_done)
         worker.errored.connect(_on_error)
-        worker.finished.connect(lambda: self.btn_suggest.setEnabled(True))
+        worker.finished.connect(lambda: clear_busy(self.btn_suggest))
         self._suggest_worker = worker
         worker.start()
 
@@ -1244,7 +1246,8 @@ class BatchTabWidget(QWidget):
         if not path:
             return
         try:
-            self._open_session(Path(path))
+            with busy(self.btn_open_session, 'Opening...', lock=False):
+                self._open_session(Path(path))
         except Exception as e:  # unreadable file, missing h5py, ...
             QMessageBox.warning(
                 self, 'Cannot open session', f'{type(e).__name__}: {e}'
@@ -1439,20 +1442,24 @@ class BatchTabWidget(QWidget):
             )
             if answer != QMessageBox.Yes:
                 return False
+        button = self.btn_save_session_as if save_as else self.btn_save_session
         try:
-            if copy_from is not None:  # the image and predictions come along
-                Path(path).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(copy_from, path)
-            sio.save_edits(
-                path,
-                corrected=corrected,
-                corrected_layer=layer_name,
-                # no ticked layers: keep the ones already in the file
-                extras=payloads or None,
-                raw=raw,
-                source_name=source_name,
-                layer_state=sio.layer_state_of(v),
-            )
+            with busy(button, 'Saving...', lock=False):
+                if (
+                    copy_from is not None
+                ):  # the image and predictions come along
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(copy_from, path)
+                sio.save_edits(
+                    path,
+                    corrected=corrected,
+                    corrected_layer=layer_name,
+                    # no ticked layers: keep the ones already in the file
+                    extras=payloads or None,
+                    raw=raw,
+                    source_name=source_name,
+                    layer_state=sio.layer_state_of(v),
+                )
         except Exception as e:
             QMessageBox.warning(
                 self, 'Cannot save session', f'{type(e).__name__}: {e}'
@@ -1534,6 +1541,10 @@ class BatchTabWidget(QWidget):
         ):
             w.setEnabled(not running)
         self.group_sess.setEnabled(not running)
+        if running:
+            set_busy(self.btn_start_batch, 'Processing...', lock=False)
+        else:
+            clear_busy(self.btn_start_batch)
         self.btn_start_batch.setEnabled(
             not running and (bool(self.files) or len(self.folders) > 1)
         )

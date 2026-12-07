@@ -51,9 +51,16 @@ and finds them by their names:
 | Superpixels | Superpixels | `sp_<image>` |
 | Cells | GASP | `gasp_cells_<image>` |
 
-Do not rename these layers between steps. If you make a layer yourself and
-want to use it as the wall prediction, give it a name that starts with `pred_`
-(see [section 2](#2-superpixels)).
+Do not rename these layers between steps. A layer you make yourself (for
+example a wall mask you drew) can be used as the wall prediction too: see
+[section 2](#2-superpixels).
+
+**Long steps.** When you press a button that starts slow work (loading a model,
+predicting, superpixels, GASP, measuring, training, saving), the button turns
+dark and greyed out and shows what it is doing, for example `Measuring...`, and
+the other run buttons are disabled until it is done. Everything is restored
+when the step ends, or if it fails. On large images some steps take minutes;
+the viewer's status bar and the progress bars show how far they are.
 
 <!-- TODO: screenshot of the six tabs, docs/img/tabs.png -->
 
@@ -142,8 +149,9 @@ small is repaired by GASP, a superpixel that crosses a wall is not.
 The **Superpixel & Seed Generation** panel in tab 1 makes them.
 
 1. Pick an **Algorithm**.
-2. Pick the **Semantic / Pred Layer**. This list only shows image layers whose
-   name starts with `pred_`.
+2. Pick the **Semantic / Pred Layer**. Any image layer can be used, for example
+   a wall mask you drew yourself. The predictions (`pred_...`) are listed first,
+   and a new prediction is selected automatically when it appears.
 3. Set the parameters (see below) and press **Generate Superpixels**.
 
 The result is the labels layer `sp_<image>`. Each colour is one superpixel.
@@ -568,8 +576,9 @@ These work on the files the plugin writes. Each has `--help`.
 * **The model dropdown shows `[download]` and nothing happens.** The first load
   downloads about 200 MB; check the status line and your connection. A model
   can also be installed from a zip with **Install model zip...**.
-* **The superpixel tool does not list my layer.** Only image layers whose name
-  starts with `pred_` are listed under **Semantic / Pred Layer**.
+* **The superpixel tool does not list my layer.** Only image layers are listed
+  under **Semantic / Pred Layer**. A Labels layer must first be converted to an
+  image layer (right-click the layer in napari).
 * **"Seed layer" complains that there is no `geo_skel_` layer.** The skeleton
   and ridge seeds need a model with a geometry head. Pick a different seed, or use another
   algorithm (Distance Watershed needs only the wall prediction).

@@ -19,6 +19,7 @@ from qtpy.QtWidgets import (
 
 from w_seg_napari._affinity import layer_payloads
 from w_seg_napari._batch_io import to_rgb
+from w_seg_napari._busy import clear_busy, register_heavy, set_busy
 from w_seg_napari._geometry_fields import geometry_payloads
 from w_seg_napari._wsegutils import get_model_config, process_large_image
 
@@ -195,6 +196,7 @@ class WNetWidget(QGroupBox):
             'font-weight: bold; background-color: #2b5b84; color: white; padding: 6px;'
         )
         self.predict_btn.clicked.connect(self._on_predict)
+        register_heavy(self.predict_btn)
 
         self.cancel_btn = QPushButton('❌ Cancel')
         self.cancel_btn.setStyleSheet(
@@ -236,7 +238,11 @@ class WNetWidget(QGroupBox):
 
     def _set_ui_processing_state(self, is_processing: bool):
         """Toggles widget UI controls depending on execution status."""
-        self.predict_btn.setEnabled(not is_processing)
+        if is_processing:
+            set_busy(self.predict_btn, 'Predicting...')
+        else:
+            clear_busy(self.predict_btn)
+            self.predict_btn.setEnabled(True)
         self.combo_image_layer.setEnabled(not is_processing)
         self.spin_patch_size.setEnabled(not is_processing)
         self.spin_stride.setEnabled(not is_processing)

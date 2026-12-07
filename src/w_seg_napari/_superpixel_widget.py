@@ -25,6 +25,7 @@ from w_seg_napari._affinity import (
     mutex_inputs,
 )
 from w_seg_napari._batch_io import VIRTUAL_SEEDS, virtual_seed_layer_name
+from w_seg_napari._busy import busy_handler, register_heavy
 from w_seg_napari._geometry_fields import rgb_to_direction
 from w_seg_napari._seeded_watershed import seeded_edt_watershed
 
@@ -58,6 +59,7 @@ class SuperpixelWidget(QGroupBox):
     def __init__(self, viewer: napari.Viewer, parent=None):
         super().__init__('Superpixel & Seed Generation', parent)
         self.viewer = viewer
+        self._known_predictions = set()
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
@@ -404,6 +406,7 @@ class SuperpixelWidget(QGroupBox):
             'font-weight: bold; background-color: #2b5b84; color: white; padding: 6px;'
         )
         self.btn_run.clicked.connect(self._on_run_clicked)
+        register_heavy(self.btn_run)
         main_layout.addWidget(self.btn_run)
 
         self._on_algorithm_changed(0)
@@ -473,8 +476,34 @@ class SuperpixelWidget(QGroupBox):
 
             combo.blockSignals(False)
 
+        def _update_prediction_combo(combo: QComboBox):
+            """
+            Every image layer can be used; the predictions (pred_*) come first
+            and a new prediction is selected automatically.
+            """
+            current = combo.currentText()
+            images = [
+                lay
+                for lay in self.viewer.layers
+                if isinstance(lay, napari.layers.Image)
+            ]
+            images.sort(key=lambda lay: not lay.name.startswith('pred_'))
+            preds = [
+                lay.name for lay in images if lay.name.startswith('pred_')
+            ]
+            new_preds = [n for n in preds if n not in self._known_predictions]
+            self._known_predictions = set(preds)
+            combo.blockSignals(True)
+            combo.clear()
+            for layer in images:
+                combo.addItem(layer.name, userData=layer)
+            pick = new_preds[-1] if new_preds else current
+            index = combo.findText(pick)
+            combo.setCurrentIndex(index if index != -1 else 0)
+            combo.blockSignals(False)
+
         # Standar layers with selected prfixes
-        _update_combo(self.combo_sem_layer, prefix='pred_')
+        _update_prediction_combo(self.combo_sem_layer)
         self._refresh_seed_combo()
         current = self.combo_aff.currentText()
         self.combo_aff.blockSignals(True)
@@ -749,6 +778,7 @@ class SuperpixelWidget(QGroupBox):
 
         raise ValueError(f'Unknown superpixel algorithm index {algo_idx}')
 
+    @busy_handler('btn_run', 'Generating superpixels...')
     def _on_run_clicked(self):
         params = self.snapshot_params()
         algo_name = params['algo_name']
