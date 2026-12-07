@@ -4,8 +4,6 @@ This tutorial follows one image through the plugin, from the first prediction
 to a table of measurements, and then shows how to do the same for a whole
 folder. Each part names the buttons and options as they appear on screen.
 
-> **Draft.** Places marked **TODO** need a screenshot, a number or a decision
-> from the author. Screenshots go in `docs/img/`.
 
 Contents
 
@@ -36,6 +34,8 @@ plugin has six tabs:
 | 5. Batch Mode | Process folders; open, correct and save sessions; summary tables |
 | 6. Train Model | Make training data and train your own model |
 
+![Tabs](/img/tabs.png)
+
 **Images.** The plugin works on 2D images. In batch mode the accepted file
 types are `.tif`, `.tiff`, `.png`, `.jpg`, `.jpeg`, `.h5` and `.hdf5`. Open a
 single image with `File > Open File(s)...`.
@@ -61,8 +61,6 @@ dark and greyed out and shows what it is doing, for example `Measuring...`, and
 the other run buttons are disabled until it is done. Everything is restored
 when the step ends, or if it fails. On large images some steps take minutes;
 the viewer's status bar and the progress bars show how far they are.
-
-<!-- TODO: screenshot of the six tabs, docs/img/tabs.png -->
 
 ----------------------------------
 
@@ -101,8 +99,13 @@ affinities it predicts, whether it has a geometry head, and the YOLO cell
 classifier and tissue mask that belong to it. You normally do not need to
 change anything for these to work.
 
-**TODO:** add a line on how to judge whether a model fits your images (image
-magnification / pixel size the models were trained on).
+Aspen shoot model is trained on with large magnification (40x) and with Toluidine
+blue stained sections. It might work with other Toluidine Blue sections as well-
+Arabidopsis root model is trained with 20x magnification and with Toluidine blue
+and Ruthenium red staining.
+Arabidopsis leaf epidermis is trained on Differential interference contrast (DIC)
+microscopy with x magnification
+**TODO:** check DIC magnification
 
 ### Predict
 
@@ -129,7 +132,7 @@ When it finishes you have the wall prediction `pred_<image>` (bright = cell
 wall) and the affinity layers `aff_k..._<image>`. Models with a geometry head
 also add `geo_skel_<image>` and `geo_dist_<image>`.
 
-<!-- TODO: screenshot: image, pred_ layer and one affinity layer side by side -->
+![Original image and predicted layer side by side](/img/pred.png)
 
 **Check the prediction before you continue.** Walls should be continuous and
 should close the cells. Gaps in the walls lead to merged cells; extra wall
@@ -169,8 +172,8 @@ should be covered by several superpixels each.
 | Mutex Watershed (elf) | Affinities (and a signal layer) | |
 | Seeded EDT Watershed (any seed layer) | Wall prediction and seeds | **Seeds from** a seed layer (a skeleton or distance map such as `geo_skel_`, `geo_dist_`, or a Labels layer you made), or one of the ridge options (convergence, Sato filter, or both), which are built from the `geo_dist_` and `geo_dir_` layers of a model with a geometry head. |
 
-**TODO:** state which algorithm is recommended for which model, and add one
-sentence on how the algorithms differ in practice.
+For most models Seeded EDT Watershed or Distance Watershed - Local affinity Watershed can work on some cases, Mutex and Felzenszwalb
+are recommended only for cases where the output data is specifically trained for these algorithms.
 
 The algorithms that use affinities enable **Affinities of** (which prediction)
 and **Affinity Smoothing (Sigma)**.
@@ -221,7 +224,8 @@ In the **GASP** panel:
    combined: `average` (default), `single_linkage`, `complete_linkage`, `sum`
    or `abs_max`.
 5. **Beta** (default 0.90): the bias towards merging or not merging the
-   superpixels. **TODO:** describe the direction (see below).
+   superpixels. The lower the value, the more the superpixels are merged.
+   Beta of 1 will keep superpixels as they are.
 6. **K Offset (old models)**: only for old models with `affH_` / `affV_`
    layers. Newer models store their offsets with the layers.
 7. Press **Run GASP Clustering**.
@@ -231,8 +235,7 @@ is hidden. Check it against the image:
 
 * **Two cells joined into one** (under-segmentation) or **one cell cut into
   pieces** (over-segmentation): change **Beta** in small steps (for example
-  0.05) and run again. **TODO:** state which direction of Beta gives larger
-  cells; verify on a test image before writing it here.
+  0.05) and run again. Higher beta gives larger superpixels.
 * A mistake that comes back for the same cells whatever you set: go back to
   the superpixels. GASP cannot split a superpixel, so a superpixel that crosses
   a wall always ends up inside one cell.
@@ -244,7 +247,7 @@ cells that are probably wrong
 same tab grow or shrink all the cells by a number of pixels (**Inflate / erode
 labels**), merge touching cells by border length, and remove unconnected noise.
 
-<!-- TODO: screenshot: gasp_cells layer over the image -->
+![GASP labels overlayed on top of the original image](/img/gasp.png)
 
 ----------------------------------
 
@@ -262,7 +265,12 @@ Contact Topology**.
   corrected version of it.
 * **Signal Layer**: the layer the cell wall thickness is read from, usually
   the wall prediction `pred_<image>`. **Invert Signal Intensity** is on by
-  default; **TODO:** state when it must be switched off.
+  default; If you are using predicted layer (pred_your image name) turn
+  Invert Signal Intensity **OFF**. Higher pixels values are interpreted as
+  cell wall in ray casting. To check from where the cell wall rays are
+  sampled you can activate **Show processed Signal Image** to make sure.
+  You can use **Label Inspection Tools** to visualize rays and cell neighbours
+  to fine tune Sampling Parameters
 
 **Sampling Parameters**
 
@@ -302,8 +310,7 @@ Measurement** stops it.
 A table with one row per cell. The columns include `label_id`, position and
 shape of the cell, the wall thickness (`mean_`, `median_`, `std_`, `min_` and
 `max_wall_thickness`), and, with YOLO on, `yolo_pred_tissue` (the tissue type,
-for example `07_periderm`) and `yolo_pred_confidence`. **TODO:** add the full
-list of columns, with units.
+for example `07_periderm`) and `yolo_pred_confidence`.
 
 **Feature Visualization** colours the cells by one measurement
 (**Feature to Visualize**, **Colormap**, **Visualize Feature Map**).
@@ -535,8 +542,8 @@ For two genotypes, with checking and correcting:
    already processed** off.
 8. Use `per_group_summary.csv` or the scripts in the next section.
 
-**TODO:** add a worked example with real folder names and a screenshot of the
-batch tab with the settings that were used for the published data.
+![Batch tab example](/img/batch_tab.png)
+![Batch tab example for settings](/img/batch_settings.png)
 
 ----------------------------------
 
@@ -566,8 +573,6 @@ These work on the files the plugin writes. Each has `--help`.
   `scripts/train_cell_classifier.py SESSIONS --out cell_classifier.joblib`.
 * **How good is the segmentation?** `scripts/instance_f1.py` compares the
   batch labels with your corrected labels (F1 at IoU 0.5, 0.75, 0.9).
-
-**TODO:** one worked example per script with a small test dataset.
 
 ----------------------------------
 
