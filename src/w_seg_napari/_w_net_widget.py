@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from napari.qt.threading import thread_worker
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
@@ -17,6 +18,9 @@ from qtpy.QtWidgets import (
 )
 
 from w_seg_napari._affinity import layer_payloads
+from w_seg_napari._batch_io import to_rgb
+from w_seg_napari._busy import clear_busy, register_heavy, set_busy
+from w_seg_napari._geometry_fields import geometry_payloads
 from w_seg_napari._wsegutils import get_model_config, process_large_image
 
 
@@ -30,11 +34,12 @@ class WNetWidget(QGroupBox):
     ):
         super().__init__('W-Net Model Inference', parent)
         self.viewer = viewer
-        self.generator = generator
+        self._generator = generator
         self.device = device or (
             'cuda' if torch.cuda.is_available() else 'cpu'
         )
 
+        self._tissue = None  # (folder, model, config) of the mask model
         self.live_update_layer = None
         self.output_layer = None
         self.worker = None
@@ -58,6 +63,83 @@ class WNetWidget(QGroupBox):
             )
 
         self.refresh_layer_choices()
+
+    @property
+    def generator(self):
+        return self._generator
+
+    @generator.setter
+    def generator(self, value):
+        # a new model may or may not come with a tissue mask model
+        self._generator = value
+        if hasattr(self, 'chk_tissue'):
+            self.refresh_tissue_option()
+
+    def _tissue_folder(self):
+        """Folder of the tissue mask model of the loaded model, or None."""
+        from w_seg_napari import _tissue_mask as tm
+        from w_seg_napari._wsegutils import get_active_model_info
+
+        if self._generator is None:
+            return None
+        return tm.find_tissue_mask(get_active_model_info().get('folder'))
+
+    def refresh_tissue_option(self):
+        """The tissue mask checkboxes: on and usable when the loaded model
+        comes with a tissue mask model, off and greyed out when not."""
+        has = self._tissue_folder() is not None
+        self.chk_tissue.setEnabled(has)
+        self.chk_tissue_convex.setEnabled(has)
+        self.chk_tissue.setChecked(has)
+        self.chk_tissue.setToolTip(
+            'The tissue mask model of the loaded model finds the tissue on '
+            'the whole image first (512 x 512); tiles of the prediction '
+            'outside it are skipped. The mask is shown as a layer.'
+            if has
+            else 'The loaded model has no tissue mask model '
+            '(tissue_mask.keras + tissue_mask.json in its folder).'
+        )
+
+    def _tissue_lookup_for(self, rgb01):
+        """TissueLookup of the image, or None when the option is off."""
+        if not (self.chk_tissue.isEnabled() and self.chk_tissue.isChecked()):
+            return None
+        from w_seg_napari import _tissue_mask as tm
+
+        folder = self._tissue_folder()
+        if folder is None:
+            return None
+        if self._tissue is None or self._tissue[0] != str(folder):
+            model, cfg = tm.load_tissue_mask(folder, self.device)
+            self._tissue = (str(folder), model, cfg)
+        _, model, cfg = self._tissue
+        return tm.tissue_lookup(
+            model,
+            cfg,
+            rgb01,
+            self.device,
+            convex=self.chk_tissue_convex.isChecked(),
+        )
+
+    def _show_tissue_layer(self, look, scale, translate):
+        """The mask as a Labels layer on top of the image."""
+        h, w = look.mask.shape
+        H, W = look.shape
+        data = look.mask.astype(np.uint8)
+        sc = (scale[-2] * H / h, scale[-1] * W / w)
+        if 'tissue_mask' in self.viewer.layers:
+            layer = self.viewer.layers['tissue_mask']
+            layer.data = data
+            layer.scale = sc
+            layer.translate = translate
+        else:
+            self.viewer.add_labels(
+                data,
+                name='tissue_mask',
+                scale=sc,
+                translate=translate,
+                opacity=0.35,
+            )
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -94,6 +176,19 @@ class WNetWidget(QGroupBox):
         mode_layout.addWidget(self.radio_live)
         form_layout.addRow('Execution Mode:', mode_layout)
 
+        # 4b. Tissue mask (only when the loaded model has one)
+        tissue_layout = QHBoxLayout()
+        self.chk_tissue = QCheckBox('Skip background (tissue mask)')
+        self.chk_tissue_convex = QCheckBox('Convex')
+        self.chk_tissue_convex.setToolTip(
+            'Use the convex hull of every piece of tissue: no notches, so '
+            'a thin edge of the tissue is not cut off.'
+        )
+        tissue_layout.addWidget(self.chk_tissue)
+        tissue_layout.addWidget(self.chk_tissue_convex)
+        form_layout.addRow('Tissue:', tissue_layout)
+        self.refresh_tissue_option()
+
         # 5. Action Buttons (Predict & Cancel)
         btn_layout = QHBoxLayout()
         self.predict_btn = QPushButton('Predict Matrix Output')
@@ -101,6 +196,7 @@ class WNetWidget(QGroupBox):
             'font-weight: bold; background-color: #2b5b84; color: white; padding: 6px;'
         )
         self.predict_btn.clicked.connect(self._on_predict)
+        register_heavy(self.predict_btn)
 
         self.cancel_btn = QPushButton('❌ Cancel')
         self.cancel_btn.setStyleSheet(
@@ -142,7 +238,11 @@ class WNetWidget(QGroupBox):
 
     def _set_ui_processing_state(self, is_processing: bool):
         """Toggles widget UI controls depending on execution status."""
-        self.predict_btn.setEnabled(not is_processing)
+        if is_processing:
+            set_busy(self.predict_btn, 'Predicting...')
+        else:
+            clear_busy(self.predict_btn)
+            self.predict_btn.setEnabled(True)
         self.combo_image_layer.setEnabled(not is_processing)
         self.spin_patch_size.setEnabled(not is_processing)
         self.spin_stride.setEnabled(not is_processing)
@@ -193,7 +293,14 @@ class WNetWidget(QGroupBox):
                 f'[w-seg] Running prediction on {self.device}...'
             )
 
-        raw_data = image_layer.data
+        # Greyscale (H, W), single-channel or RGBA images become (H, W, 3)
+        try:
+            raw_data = to_rgb(image_layer.data)
+        except ValueError as e:
+            print(f'[w-seg] Error: {e}')
+            if self.viewer:
+                self.viewer.status = f'[w-seg] Error: {e}'
+            return
         H, W = raw_data.shape[0], raw_data.shape[1]
 
         if raw_data.dtype == np.uint8:
@@ -202,6 +309,22 @@ class WNetWidget(QGroupBox):
             raw_data = raw_data.astype(np.float32)
 
         input_tensor = torch.from_numpy(raw_data).permute(2, 0, 1).float()
+
+        tile_filter = None
+        try:
+            look = self._tissue_lookup_for(raw_data)
+        except Exception as e:  # a broken mask model must not stop the run
+            look = None
+            print(f'[w-seg] Tissue mask not used: {e}')
+        if look is not None:
+            self._show_tissue_layer(
+                look, image_layer.scale, image_layer.translate
+            )
+            tile_filter = lambda y, x, size: look.keep_tile(y, x, size, 0.01)  # noqa: E731
+            print(
+                f'[w-seg] Tissue mask: {look.mask.mean():.0%} of the image '
+                'is tissue.'
+            )
 
         # Capture spatial metadata from cropped input layer
         layer_scale = image_layer.scale
@@ -241,6 +364,7 @@ class WNetWidget(QGroupBox):
         cfg = get_model_config(self.generator)
         pre = cfg['preprocessing']
         output_names = (cfg['outputs']['wall'], cfg['outputs']['affinity'])
+        geometry_name = cfg['outputs'].get('geometry')  # wasp_v4 models only
 
         # Instantiate background thread worker using napari.qt.thread_worker
         @thread_worker
@@ -257,6 +381,8 @@ class WNetWidget(QGroupBox):
                     hue_encoding=pre['hue_encoding'],
                     enable_lab=pre['enable_lab'],
                     output_names=output_names,
+                    geometry_name=geometry_name,
+                    tile_filter=tile_filter,
                 )
             )
 
@@ -310,7 +436,11 @@ class WNetWidget(QGroupBox):
         self, result, original_name, layer_scale, layer_translate, cfg
     ):
         """Called when thread returns output or gets cancelled."""
-        final_sem, final_aff = result if result else (None, None)
+        final_geo = None
+        if result and len(result) == 3:
+            final_sem, final_aff, final_geo = result
+        else:
+            final_sem, final_aff = result if result else (None, None)
 
         self._cleanup_live_layer()
         self._set_ui_processing_state(False)
@@ -346,6 +476,11 @@ class WNetWidget(QGroupBox):
                 )
             self.viewer.layers.move(self.viewer.layers.index(aff_layer), 0)
 
+        if final_geo is not None:
+            self._add_geometry_layers(
+                final_geo, original_name, layer_scale, layer_translate
+            )
+
         if predicted_layer_name in self.viewer.layers:
             final_layer = self.viewer.layers[predicted_layer_name]
             final_layer.data = sem_numpy
@@ -373,6 +508,31 @@ class WNetWidget(QGroupBox):
         print('[w-seg] Processing complete!')
         if self.viewer:
             self.viewer.status = '[w-seg] Prediction complete!'
+
+    def _add_geometry_layers(self, geo, source, scale, translate):
+        """Edge distance, skeleton, direction (RGB) and vector layers."""
+        for p in geometry_payloads(geo, source):
+            name, data = p['name'], p['data']
+            if name in self.viewer.layers:
+                layer = self.viewer.layers[name]
+                layer.data = data
+                layer.scale = scale
+                layer.translate = translate
+                continue
+            kwargs = dict(
+                name=name, scale=scale, translate=translate, **p['kwargs']
+            )
+            if p['kind'] == 'vectors':
+                self.viewer.add_vectors(data, **kwargs)
+            elif p['kind'] == 'rgb':
+                self.viewer.add_image(data, rgb=True, **kwargs)
+            else:
+                self.viewer.add_image(data, **kwargs)
+        # under everything, so that on top of the original image only the
+        # predicted cell wall is drawn
+        for p in geometry_payloads(geo, source):
+            if p['name'] in self.viewer.layers:
+                self.viewer.layers.move(self.viewer.layers.index(p['name']), 0)
 
     def get_settings(self):
         return {

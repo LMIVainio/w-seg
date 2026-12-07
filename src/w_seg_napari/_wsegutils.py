@@ -3,7 +3,6 @@ import sys
 
 os.environ['KERAS_BACKEND'] = 'torch'
 import inspect
-import json
 import math
 
 # =====================================================================
@@ -28,7 +27,6 @@ from urllib.error import HTTPError, URLError
 # =====================================================================
 # Loading and saving h5 payloads
 # =====================================================================
-import h5py
 import keras
 import kornia.color as K_color
 
@@ -88,6 +86,7 @@ from w_seg_napari._curation_ops import (
     merge_label_groups,
     touching_groups,
 )
+from w_seg_napari._geometry_fields import clean_geometry
 
 
 def get_device() -> torch.device:
@@ -474,7 +473,19 @@ BUNDLE_DIR = Path.home() / '.wseg_models'
 # model.keras, config.json and optionally the paired YOLO file. Add one line
 # per released model, e.g.
 #   'aspen_tolblue_v1': 'https://github.com/LMIVainio/w-seg/releases/download/w-seg/aspen_tolblue_v1.zip',
-MODEL_ZIP_URL_MAP = {}
+_RELEASE_BASE = 'https://github.com/LMIVainio/w-seg/releases/download/w-seg/'
+MODEL_ZIP_URL_MAP = {
+    'At_RuR_ToBlu_yolo_2026_11': _RELEASE_BASE
+    + 'At_RuR_ToBlu_yolo_2026_11.zip',
+    'At_stomata_2026-11': _RELEASE_BASE + 'At_stomata_2026-11.zip',
+    'Populus_ToBlu2026_11': _RELEASE_BASE + 'Populus_ToBlu2026_11.zip',
+}
+# What the user sees in the model dropdown (the zip name is the key)
+MODEL_ZIP_LABELS = {
+    'Populus_ToBlu2026_11': 'Aspen shoot (Populus, ToBlu)',
+    'At_RuR_ToBlu_yolo_2026_11': 'Arabidopsis root (RuR + ToBlu)',
+    'At_stomata_2026-11': 'Arabidopsis leaf epidermis',
+}
 
 # Old-style weights files do not carry a config, so what travels with them
 # (paired YOLO classifier, radial symmetry preset) is listed here.
@@ -495,6 +506,8 @@ _ACTIVE_MODEL_INFO = {
     'name': None,
     'yolo': None,
     'radial_symmetry': None,
+    'yolo_crop': None,
+    'folder': None,  # the bundle folder (None for an old weights file)
 }
 
 
@@ -504,9 +517,17 @@ def get_active_model_info() -> dict:
     return dict(_ACTIVE_MODEL_INFO)
 
 
-def _set_active_model_info(name, yolo, radial_symmetry):
+def _set_active_model_info(
+    name, yolo, radial_symmetry, yolo_crop=None, folder=None
+):
+    """yolo_crop: crop settings of the paired YOLO classifier (None = the
+    plugin defaults, see _model_config.DEFAULT_YOLO_CROP)."""
     _ACTIVE_MODEL_INFO.update(
-        name=name, yolo=yolo, radial_symmetry=radial_symmetry
+        name=name,
+        yolo=yolo,
+        radial_symmetry=radial_symmetry,
+        yolo_crop=yolo_crop,
+        folder=folder,
     )
 
 
@@ -612,7 +633,7 @@ def load_my_generator(
 
     bundle = find_bundle(w_name)
     if bundle is not None:
-        from w_seg_napari._model_config import get_companions
+        from w_seg_napari._model_config import get_companions, get_yolo_crop
 
         generator, cfg = load_model_bundle(bundle, device)
         _MODEL_CONFIGS[generator] = cfg
@@ -625,8 +646,21 @@ def load_my_generator(
             bundle.name,
             str(yolo_file) if yolo_file else None,
             comp['radial_symmetry'],
+            get_yolo_crop(cfg),
+            folder=str(bundle),
         )
         print(f'Model bundle loaded on device: {device}')
+        info = ', '.join(
+            f'{k}: {v}'
+            for k, v in (
+                ('name', cfg.get('name')),
+                ('input shape', cfg.get('input', {}).get('shape')),
+                ('created', cfg.get('created')),
+            )
+            if v
+        )
+        if info:
+            print(f'Model info -> {info}')
         print(f'Model loaded from folder: {bundle}')
         print(
             f'Affinity layout: {cfg["affinity"]["ranges"]} px x {cfg["affinity"]["direction_names"]}'
@@ -937,13 +971,23 @@ def process_large_image(
     hue_encoding='raw',
     enable_lab=True,
     output_names=('semantic_head', 'affinity_head'),
+    geometry_name=None,
+    tile_filter=None,
 ):
     """
     Memory-safe inference pipeline for Napari.
 
+    tile_filter: optional function (y, x, patch_size) -> bool; a tile for
+    which it returns False is skipped like an empty background tile (the
+    tissue mask uses this).
+
     Works with old models (output: (semantic, affinity) tuple, 2 affinity
     channels) and new models (output: dict, any number of affinity channels).
     Returns (semantic [1, H, W], affinities [n, H, W]).
+
+    With ``geometry_name`` (the geometry output of a wasp_v4 model) the
+    stitched geometry [4, H, W] is returned as a third value: edge distance,
+    dir_y, dir_x, skeleton. Without it the return value is unchanged.
 
     Runs global 6-channel preprocessing on CPU (RAM) to avoid GPU VRAM spikes,
     then transfers individual 256x256 patches to CUDA for model inference.
@@ -979,6 +1023,20 @@ def process_large_image(
 
     large_6ch_cpu = large_6ch_cpu.squeeze(0)  # Shape: (6, H, W) on CPU
     _, H, W = large_6ch_cpu.shape
+    H0, W0 = H, W  # the size of the image itself
+
+    # An image (or crop) smaller than a patch is padded up to the patch size
+    # with its edge pixels and cut back at the end. The padding is not
+    # foreground, so it adds nothing to the prediction.
+    pad_h, pad_w = max(0, patch_size - H), max(0, patch_size - W)
+    if pad_h or pad_w:
+        large_6ch_cpu = F.pad(
+            large_6ch_cpu.unsqueeze(0), (0, pad_w, 0, pad_h), mode='replicate'
+        ).squeeze(0)
+        is_foreground_2d = (
+            F.pad(is_foreground_2d.float(), (0, pad_w, 0, pad_h)) > 0.5
+        )
+        H, W = H + pad_h, W + pad_w
 
     # 3. INITIALIZE CANVASES IN SYSTEM RAM (CPU) TO SAVE VRAM
     sem_canvas_cpu = torch.zeros((1, H, W), dtype=torch.float32)
@@ -987,6 +1045,7 @@ def process_large_image(
     # Allocated after the first patch, once the number of affinity channels is known
     aff_canvas_cpu = None
     aff_weight_cpu = torch.zeros((1, H, W), dtype=torch.float32)
+    geo_canvas_cpu = None  # [4, H, W], only with geometry_name
 
     # Blend mask can live on CPU for canvas accumulation
     blend_mask_cpu = create_blend_mask(patch_size).unsqueeze(0)
@@ -1011,7 +1070,9 @@ def process_large_image(
             for x in x_coords:
                 if is_cancelled and is_cancelled():
                     print('[w-seg] Inference cancelled...')
-                    return None, None
+                    return (
+                        (None, None, None) if geometry_name else (None, None)
+                    )
                 # Print progress
                 progress_count += 1
                 progress_out = progress_count / total_patches * 100
@@ -1026,7 +1087,10 @@ def process_large_image(
                 ]
 
                 # --- BRANCH A: EMPTY BACKGROUND PATCH ---
-                if not patch_fg_mask.any():
+                if not patch_fg_mask.any() or (
+                    tile_filter is not None
+                    and not tile_filter(y, x, patch_size)
+                ):
                     # Completely skip inference, masking, canvas accumulation, and live updates
                     continue
                 # Slice 6-channel patch on CPU -> (6, 256, 256)
@@ -1060,8 +1124,12 @@ def process_large_image(
                 if isinstance(model_out, dict):  # new models
                     pred_sem_gpu = model_out[output_names[0]]
                     pred_aff_gpu = model_out[output_names[1]]
+                    pred_geo_gpu = (
+                        model_out[geometry_name] if geometry_name else None
+                    )
                 else:  # old models: (semantic, affinity)
                     pred_sem_gpu, pred_aff_gpu = model_out
+                    pred_geo_gpu = None
 
                 # 4. Convert model outputs (1, 256, 256, C) -> Channels-First (1, C, 256, 256)
                 pred_sem_gpu = pred_sem_gpu.permute(
@@ -1071,8 +1139,18 @@ def process_large_image(
                     0, 3, 1, 2
                 )  # (1, n_aff, 256, 256)
 
+                if pred_geo_gpu is not None:
+                    pred_geo_gpu = pred_geo_gpu.permute(0, 3, 1, 2)
+
                 # 5. Resize predictions back to extracted patch dimensions (h, w)
                 if (h, w) != (256, 256):
+                    if pred_geo_gpu is not None:
+                        pred_geo_gpu = F.interpolate(
+                            pred_geo_gpu,
+                            size=(h, w),
+                            mode='bilinear',
+                            align_corners=False,
+                        )
                     pred_sem_gpu = F.interpolate(
                         pred_sem_gpu,
                         size=(h, w),
@@ -1094,6 +1172,13 @@ def process_large_image(
                         (pred_aff.shape[0], H, W), dtype=torch.float32
                     )
 
+                if pred_geo_gpu is not None:
+                    pred_geo = pred_geo_gpu.squeeze(0).cpu()  # (4, h, w)
+                    if geo_canvas_cpu is None:
+                        geo_canvas_cpu = torch.zeros(
+                            (pred_geo.shape[0], H, W), dtype=torch.float32
+                        )
+
                 # 7. Strictly mask predictions AND blend weights using patch_fg_mask
                 fg_mask_patch = patch_fg_mask[:h, :w].bool()
                 # Zero out bacground
@@ -1111,6 +1196,10 @@ def process_large_image(
                     pred_aff * mask_patch
                 )
                 aff_weight_cpu[:, y : y + h, x : x + w] += mask_patch
+                if pred_geo_gpu is not None:
+                    geo_canvas_cpu[:, y : y + h, x : x + w] += (
+                        pred_geo * fg_mask_patch * mask_patch
+                    )
 
                 # Live Napari Update (CPU numpy slice)
                 if live_view:
@@ -1150,7 +1239,22 @@ def process_large_image(
     final_sem[:, ~fg_mask_np] = 0.0
     final_aff[:, ~fg_mask_np] = 0.0
     sys.stdout.write('\n')
-    return final_sem, final_aff
+    inside = (slice(None), slice(0, H0), slice(0, W0))  # cut off any padding
+    if not geometry_name:
+        return final_sem[inside], final_aff[inside]
+
+    # The geometry canvas uses the same blend weights as the affinities.
+    if geo_canvas_cpu is None:  # no foreground patch at all
+        geo_canvas_cpu = torch.zeros((4, H, W), dtype=torch.float32)
+    final_geo = torch.where(
+        aff_weight_cpu > 0, geo_canvas_cpu / aff_weight_cpu, 0.0
+    ).numpy()
+    final_geo[:, ~fg_mask_np] = 0.0
+    return (
+        final_sem[inside],
+        final_aff[inside],
+        clean_geometry(final_geo[inside]),
+    )
 
 
 # =====================================================================
@@ -2195,97 +2299,6 @@ def sanitize_feature_matrix(
         raise TypeError(
             f'Unsupported input type for sanitize_feature_matrix: {type(data)}'
         )
-
-
-# =====================================================================
-# Import/export functions
-# At some point migrate CellClassificationWidget functions here
-# =====================================================================
-
-
-def export_layers_to_h5(layers_payload: list[dict], save_path: str) -> int:
-    """Headless HDF5 exporter. Writes serialized layer payloads to an HDF5 file.
-
-    Parameters
-    ----------
-    layers_payload : list[dict]
-        List of dictionaries where each item represents a layer containing:
-        'name', 'type', 'data', 'metadata', and optional 'shapes_data'.
-    save_path : str
-        Target filepath for the output .h5 file.
-
-    Returns
-    -------
-    int
-        Count of successfully exported layers.
-    """
-    if not layers_payload:
-        return 0
-
-    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-
-    written_count = 0
-    with h5py.File(save_path, 'w') as h5f:
-        for index, layer_info in enumerate(layers_payload):
-            layer_name_safe = layer_info['name'].replace('/', '_')
-            layer_type = layer_info['type']
-            metadata = layer_info.get('metadata', {})
-
-            if layer_type in ('image', 'labels'):
-                data = np.ascontiguousarray(layer_info['data'])
-                dset = h5f.create_dataset(
-                    layer_name_safe,
-                    data=data,
-                    compression='gzip',
-                    compression_opts=4,
-                )
-
-                # Store order index and metadata attributes
-                dset.attrs['order'] = index
-                dset.attrs['layer_type'] = layer_type
-
-                for k, v in metadata.items():
-                    if k == 'custom_label_colors' and isinstance(v, dict):
-                        # Serialize color dictionary safely to JSON string
-                        clean_color_dict = {}
-                        for ck, cv in v.items():
-                            if isinstance(cv, np.ndarray):
-                                cv_clean = cv.tolist()
-                            elif hasattr(cv, '__iter__'):
-                                cv_clean = [float(x) for x in cv]
-                            else:
-                                cv_clean = float(cv)
-                            clean_color_dict[str(ck)] = cv_clean
-                        dset.attrs[k] = json.dumps(clean_color_dict)
-                    else:
-                        dset.attrs[k] = v
-
-                written_count += 1
-
-            elif layer_type == 'shapes':
-                group = h5f.create_group(layer_name_safe)
-                group.attrs['order'] = index
-                group.attrs['layer_type'] = layer_type
-
-                for k, v in metadata.items():
-                    if k == 'shape_types' and isinstance(v, (list, tuple)):
-                        group.attrs[k] = json.dumps([str(s) for s in v])
-                    else:
-                        group.attrs[k] = v
-
-                shapes_group = group.create_group('shapes_data')
-                shapes_data = layer_info.get('shapes_data', [])
-                for s_idx, shape_arr in enumerate(shapes_data):
-                    shapes_group.create_dataset(
-                        f'shape_{s_idx:04d}',
-                        data=np.ascontiguousarray(shape_arr),
-                        compression='gzip',
-                        compression_opts=4,
-                    )
-
-                written_count += 1
-
-    return written_count
 
 
 # =====================================================================

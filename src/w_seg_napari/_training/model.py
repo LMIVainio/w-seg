@@ -171,6 +171,7 @@ def Generator(
     spatial_dropout=0.1,
     use_resize_conv=False,
     n_affinity=8,
+    geometry=False,
 ):
     """
     widths: channels at 256, 128, 64, 32, 16 px. widths[-1] is the bottleneck.
@@ -179,6 +180,8 @@ def Generator(
     Returns a model whose outputs are a dict:
         semantic_head (1 channel), affinity_head (n_affinity channels)
         (+ aux_semantic_32 / _64 / _128 when deep_supervision=True)
+        (+ geometry_head, 4 channels, when geometry=True: edge distance,
+         dir_y, dir_x, skeleton; see _model_config.GEOMETRY_CHANNELS)
     """
     inputs = layers.Input(shape=input_shape)
     n_levels = len(widths)
@@ -275,9 +278,68 @@ def Generator(
     )(x_aff)
 
     outputs = {'semantic_head': semantic, 'affinity_head': affinity}
+    if geometry:
+        x_geo = layers.Conv2D(
+            32, 3, padding='same', activation='relu', kernel_initializer=INIT
+        )(x)
+        g_dist = layers.Conv2D(
+            1, 1, activation='sigmoid', dtype='float32',
+            kernel_initializer=INIT,
+        )(x_geo)  # fmt: skip
+        g_dir = layers.Conv2D(
+            2, 1, activation='tanh', dtype='float32', kernel_initializer=INIT
+        )(x_geo)
+        g_skel = layers.Conv2D(
+            1, 1, activation='sigmoid', dtype='float32',
+            kernel_initializer=INIT,
+        )(x_geo)  # fmt: skip
+        outputs['geometry_head'] = layers.Concatenate(
+            axis=-1, dtype='float32', name='geometry_head'
+        )([g_dist, g_dir, g_skel])
     outputs.update(aux_outputs)
 
-    return keras.Model(inputs, outputs, name='WASP-Generator-V3')
+    return keras.Model(
+        inputs,
+        outputs,
+        name='WASP-Generator-V4' if geometry else 'WASP-Generator-V3',
+    )
+
+
+def add_input_stem(model, hidden=16):
+    """
+    Put a small learnable stem in front of a finished model and return the
+    wrapped model (same output dict).
+
+    stem(x) = x + conv1x1( act( conv3x3( act( conv1x1(x) ) ) ) )
+
+    The last conv starts at zero, so the wrapped model initially computes
+    exactly what `model` computed. Existing weights can therefore be kept
+    (--init-from) and the stem only learns what helps (re-balancing colour
+    channels, local contrast, a little sharpening). No normalisation layer is
+    used on purpose: statistics of a single patch would change from tile to
+    tile at inference and cause seams.
+    """
+    shape = model.input_shape[1:]
+    channels = shape[-1]
+    inputs = layers.Input(shape=shape)
+    h = layers.Conv2D(hidden, 1, kernel_initializer=INIT)(inputs)
+    h = act()(h)
+    h = layers.Conv2D(hidden, 3, padding='same', kernel_initializer=INIT)(h)
+    h = act()(h)
+    h = layers.Conv2D(
+        channels,
+        1,
+        kernel_initializer='zeros',
+        bias_initializer='zeros',
+        name='input_stem_out',
+    )(h)
+    x = layers.Add(name='input_stem_add')([inputs, h])
+    return keras.Model(inputs, model(x), name=f'{model.name}-stem')
+
+
+def has_input_stem(model):
+    """True when add_input_stem was applied (by layer name)."""
+    return any(lay.name == 'input_stem_out' for lay in model.layers)
 
 
 def compile_model(model, lr=2e-4):

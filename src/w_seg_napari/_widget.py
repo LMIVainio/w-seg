@@ -10,6 +10,8 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from w_seg_napari._batch_pipeline import describe_seed_source
+from w_seg_napari._model_config import has_geometry
 from w_seg_napari._train_tab_widget import Tab6Train
 from w_seg_napari._widget_tabs import (
     Tab1Pipeline,
@@ -19,6 +21,26 @@ from w_seg_napari._widget_tabs import (
     Tab5Batch,
 )
 from w_seg_napari._wsegutils import get_model_config
+
+
+def free_gpu_memory():
+    """Garbage-collect and return cached GPU memory to the driver.
+
+    (The CUDA context of this process, a few hundred MB, stays until napari
+    is closed; everything else the plugin held is released.)
+    """
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except (ImportError, RuntimeError):
+        pass
+
 
 if TYPE_CHECKING:
     import napari
@@ -256,12 +278,28 @@ class WSegMasterWidget(QWidget):
             classifier_str = (
                 self.tab4.cell_classifier._refresh_active_classifier()
             )
+        seed = {'text': None, 'problem': None}
+        if hasattr(self.tab1, 'superpixel_widget') and hasattr(
+            self.tab1.superpixel_widget, 'snapshot_params'
+        ):
+            seed = describe_seed_source(
+                self.tab1.superpixel_widget.snapshot_params(),
+                self._model_has_geometry(),
+            )
         return {
             'model_name': model_str,
             'sp_algo': sp_algo,
             'gasp_linkage': gasp_link,
             'classifier_type': classifier_str,
+            'seed': seed,
         }
+
+    def _model_has_geometry(self):
+        """True / False for the model loaded in tab 1, None if none is loaded."""
+        model = self.tab1.model_state.get('generator')
+        if model is None:
+            return None
+        return has_geometry(get_model_config(model))
 
     # =========================================================================
     # BATCH HOOKS (used by the batch tab)
@@ -286,6 +324,16 @@ class WSegMasterWidget(QWidget):
                 'the classification stage.'
             )
 
+        sp_params = self.tab1.superpixel_widget.snapshot_params()
+        if stages.get('superpixels'):
+            # tell the user now, not after the first image has been predicted
+            seed = describe_seed_source(
+                sp_params,
+                self._model_has_geometry() if stages.get('predict') else None,
+            )
+            if seed['problem']:
+                raise ValueError(seed['problem'])
+
         w_net = self.tab1.w_net_widget.get_settings()
         return {
             **batch_ui,
@@ -294,11 +342,22 @@ class WSegMasterWidget(QWidget):
             'device': self.tab1.device,
             'patch_size': w_net['patch_size'],
             'stride': w_net['stride'],
-            'sp_params': self.tab1.superpixel_widget.snapshot_params(),
+            'sp_params': sp_params,
             'gasp_params': self.tab1.gasp_widget.snapshot_params(),
             'morph_params': self.tab4.morphology_widget.snapshot_params(),
             'classifier': self.tab4.cell_classifier.clf_manager,
         }
+
+    def set_training_running(self, running: bool):
+        """Locks every tab except the training tab while a training runs."""
+        for i in range(self.tabs.count()):
+            if self.tabs.widget(i) is not self.tab6:
+                self.tabs.setTabEnabled(i, not running)
+
+    def prepare_for_training(self):
+        """Unloads the model and gives its GPU memory back before training."""
+        self.tab1.unload_model()
+        free_gpu_memory()
 
     def set_batch_running(self, running: bool):
         """Locks every tab except the batch tab while a batch runs."""
@@ -327,6 +386,21 @@ class WSegMasterWidget(QWidget):
                 colormap='gray',
                 blending='additive',
             )
+        for payload in results.get('geometry_layers', []):
+            kwargs = dict(payload['kwargs'])
+            if payload['kind'] == 'rgb':
+                kwargs['rgb'] = True
+            put(
+                payload['name'],
+                'vectors' if payload['kind'] == 'vectors' else 'image',
+                payload['data'],
+                **kwargs,
+            )
+        # the geometry maps go under everything, so that on top of the
+        # original image only the predicted cell wall is drawn
+        for payload in results.get('geometry_layers', []):
+            if payload['name'] in v.layers:
+                v.layers.move(v.layers.index(payload['name']), 0)
         put(
             f'pred_{base}',
             'image',
@@ -343,6 +417,38 @@ class WSegMasterWidget(QWidget):
                 'labels',
                 results['gasp_labels'],
                 opacity=0.8,
+            )
+        if 'error_map' in results:
+            put(
+                f'error_{base}',
+                'image',
+                results['error_map'],
+                colormap='magma',
+                contrast_limits=[0.0, 1.0],
+                opacity=0.5,
+            )
+        if 'error_type_map' in results:
+            # 1 merged, 2 fragment, 3 spurious; read by the review box
+            put(
+                f'errortype_{base}',
+                'image',
+                results['error_type_map'],
+                colormap='turbo',
+                contrast_limits=[0, 3],
+                opacity=0.5,
+                visible=False,
+            )
+        if 'yolo_labels' in results:
+            names = results.get('yolo_classes', {})
+            put(
+                f'[YOLO Cell Types] {base}',
+                'labels',
+                results['yolo_labels'],
+                opacity=0.7,
+                properties={
+                    'class_id': [0, *names],
+                    'class_name': ['background', *names.values()],
+                },
             )
         if 'class_labels' in results:
             put(

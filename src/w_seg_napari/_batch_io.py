@@ -10,6 +10,24 @@ VALID_EXTS = ('.tif', '.tiff', '.h5', '.hdf5', '.png', '.jpg', '.jpeg')
 OUTPUT_DIRNAME = 'wseg_batch'
 
 
+# Seed choices that do not need a layer: they stand for "the same map of
+# every image", so the batch can be set up before any image is predicted.
+# kind -> (label in the combo box, name prefix of the layer in the viewer)
+VIRTUAL_SEEDS = {
+    'skeleton': ('Predicted skeleton (geo_skel) - every image', 'geo_skel_'),
+    'edge_distance': (
+        'Predicted edge distance (geo_dist) - every image',
+        'geo_dist_',
+    ),
+    'prediction': ('Wall prediction (pred) - every image', 'pred_'),
+}
+
+
+def virtual_seed_layer_name(kind, source):
+    """Name of the viewer layer that a virtual seed choice means for one image."""
+    return f'{VIRTUAL_SEEDS[kind][1]}{source}'
+
+
 def list_input_files(dirpath) -> list[str]:
     """Names of the image files in a folder (sorted, results of earlier runs excluded)."""
     folder = Path(dirpath)
@@ -22,6 +40,27 @@ def list_input_files(dirpath) -> list[str]:
     )
 
 
+def find_session_dir(dirpath) -> Path:
+    """Where the sessions are: the wseg_batch folder of an image folder, or the folder itself."""
+    folder = Path(dirpath)
+    sub = folder / OUTPUT_DIRNAME
+    if sub.is_dir() and any(sub.glob('*_session.h5')):
+        return sub
+    return folder
+
+
+def list_session_names(dirpath) -> list[str]:
+    """
+    Sessions of a folder as virtual image names ('a.h5' stands for
+    a_session.h5), so the same name rules (session_path, table_path) apply.
+    """
+    suffix = '_session.h5'
+    return sorted(
+        f'{f.name[: -len(suffix)]}.h5'
+        for f in find_session_dir(dirpath).glob(f'*{suffix}')
+    )
+
+
 def output_dir(dirpath) -> Path:
     """Results go into a sub folder, so the input folder stays clean."""
     return Path(dirpath) / OUTPUT_DIRNAME
@@ -29,6 +68,11 @@ def output_dir(dirpath) -> Path:
 
 def session_path(out_dir, image_name: str) -> Path:
     return Path(out_dir) / f'{Path(image_name).stem}_session.h5'
+
+
+def cleanup_path(out_dir, image_name: str) -> Path:
+    """The log of what the clean-up after GASP changed in this image."""
+    return Path(out_dir) / f'{Path(image_name).stem}_cleanup.csv'
 
 
 def table_path(out_dir, image_name: str) -> Path:

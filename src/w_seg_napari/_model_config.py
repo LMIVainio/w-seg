@@ -21,6 +21,7 @@ BOTH axes, i.e. a distance of k * sqrt(2).
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 FORMAT_VERSION = 1
@@ -33,6 +34,31 @@ DEFAULT_RANGES = (6, 32)
 #   yolo            file name of a YOLO cell-type classifier inside the bundle (or None)
 #   radial_symmetry True/False = preset the 'radial symmetry' option, None = leave as is
 DEFAULT_COMPANIONS = {'yolo': None, 'radial_symmetry': None}
+
+# How the cell crops for the paired YOLO classifier are cut. Training and
+# prediction must use the same numbers, so a trained bundle stores them in
+# config['yolo']['crop']; bundles without that block use these defaults (the
+# values the plugin always used).
+DEFAULT_YOLO_CROP = {
+    'target_size': 256,
+    'context_factor': 2.5,
+    'min_crop_size': 153,  # int(256 * 0.6)
+    'max_crop_size': 409,  # int(256 * 1.6)
+}
+
+# The geometry head (architecture 'wasp_v4'). Channel order of 'geometry_head':
+#   edge_distance  distance to the nearest edge / the cell's largest such distance (0 at edges, 1 on the skeleton)
+#   dir_y, dir_x   unit vector pointing away from the nearest edge (zero where undefined)
+#   skeleton       thin medial-axis line of every cell
+GEOMETRY_CHANNELS = ('edge_distance', 'dir_y', 'dir_x', 'skeleton')
+DEFAULT_GEOMETRY = {
+    'channels': list(GEOMETRY_CHANNELS),
+    'distance': 'cell_normalised',
+    'direction': 'unit_vector_away_from_nearest_edge',
+    'skeleton_width': 2,  # px
+    'skeleton_min_rel': 0.2,  # skeleton pixels below this share of the cell's maximum distance are dropped (spurs)
+    'min_edge_distance': 2,  # px; the direction is only defined further than this from an edge
+}
 
 DEFAULT_DENOISE = {
     'kind': 'bilateral',
@@ -57,17 +83,42 @@ def make_config(
     input_channels=6,
     denoise=None,
     companions=None,
+    name=None,
+    description=None,
+    image_channels=3,
+    geometry=False,
 ):
-    """The config dict that is saved next to the model weights."""
+    """The config dict that is saved next to the model weights.
+
+    name / description / created: free information about the model.
+    input.shape is the shape of one preprocessed patch the network receives
+    (H, W, channels); preprocessing.input_image_channels is what the preprocessing
+    takes in (RGB = 3; mono images are repeated into 3) and
+    preprocessing.output_channels is what it hands the network, so both ends of
+    the preprocessing are written down and checked against each other.
+    """
     if len(directions) != len(direction_names):
         raise ValueError(
             'directions and direction_names must have equal length'
         )
     offsets = make_offsets(ranges, directions)
-    return {
+    cfg = {
         'format_version': FORMAT_VERSION,
-        'input': {'channels': input_channels, 'patch_size': patch_size},
+        'architecture': {
+            'name': 'wasp_v4' if geometry else 'wasp_v3',
+            'geometry_head': bool(geometry),
+        },
+        'name': name,
+        'description': description,
+        'created': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),
+        'input': {
+            'channels': input_channels,
+            'patch_size': patch_size,
+            'shape': [patch_size, patch_size, input_channels],
+        },
         'preprocessing': {
+            'input_image_channels': image_channels,
+            'output_channels': input_channels,
             'enable_lab': enable_lab,
             'hue_encoding': hue_encoding,
             'stretch_percentiles': [1, 99],
@@ -83,6 +134,15 @@ def make_config(
             'convention': '1 = same cell, 0 = different cell or wall',
         },
     }
+    if geometry:
+        cfg['outputs']['geometry'] = 'geometry_head'
+        cfg['geometry'] = dict(DEFAULT_GEOMETRY)
+    return cfg
+
+
+def has_geometry(cfg):
+    """True when the model has a geometry head."""
+    return 'geometry' in cfg.get('outputs', {})
 
 
 def legacy_config():
@@ -111,6 +171,29 @@ def validate_config(cfg):
         )
     if len(aff['direction_names']) != len(aff['directions']):
         raise ValueError('direction_names and directions differ in length')
+    if has_geometry(cfg):
+        geo = cfg.get('geometry', {})
+        if list(geo.get('channels', [])) != list(GEOMETRY_CHANNELS):
+            raise ValueError(
+                f'geometry.channels must be {list(GEOMETRY_CHANNELS)}, got {geo.get("channels")}'
+            )
+    inp = cfg.get('input', {})
+    pre = cfg.get('preprocessing', {})
+    shape = inp.get('shape')
+    if shape is not None and list(shape) != [
+        inp.get('patch_size'),
+        inp.get('patch_size'),
+        inp.get('channels'),
+    ]:
+        raise ValueError(
+            f'input.shape {shape} does not match patch_size and channels'
+        )
+    out_ch = pre.get('output_channels')
+    if out_ch is not None and out_ch != inp.get('channels'):
+        raise ValueError(
+            f'The preprocessing produces {out_ch} channels but the model '
+            f'input has {inp.get("channels")}'
+        )
     return cfg
 
 
@@ -133,6 +216,67 @@ def get_companions(cfg, bundle_dir=None):
         if len(pts) == 1:
             comp['yolo'] = pts[0].name
     return comp
+
+
+def get_yolo_crop(cfg):
+    """Crop settings of the paired YOLO classifier (defaults for old bundles)."""
+    crop = dict(DEFAULT_YOLO_CROP)
+    crop.update((cfg.get('yolo') or {}).get('crop') or {})
+    return crop
+
+
+def attach_yolo(bundle_dir, weights, out_dir, info=None):
+    """
+    Write a copy of the W-seg bundle `bundle_dir` into `out_dir` that also
+    holds the YOLO classifier `weights` (a .pt file).
+
+    The config gets companions.yolo = the weights' file name and a 'yolo'
+    block built from `info` (dict with optional keys: crop, class_names,
+    class_ids, training). Any other .pt file in the copied bundle is left out,
+    so the bundle always has exactly one paired classifier. Returns out_dir.
+    Needs no keras: it only copies files and edits config.json.
+    """
+    import shutil
+
+    bundle_dir, out_dir, weights = (
+        Path(bundle_dir),
+        Path(out_dir),
+        Path(weights),
+    )
+    if (
+        not (bundle_dir / 'model.keras').is_file()
+        or not (bundle_dir / 'config.json').is_file()
+    ):
+        raise FileNotFoundError(
+            f'{bundle_dir} is not a model bundle (needs model.keras and config.json)'
+        )
+    if not weights.is_file():
+        raise FileNotFoundError(f'YOLO weights not found: {weights}')
+    if out_dir.resolve() == bundle_dir.resolve():
+        raise ValueError('Write the new bundle to a different folder.')
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError(f'{out_dir} already exists and is not empty')
+
+    cfg = load_config(bundle_dir / 'config.json')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for item in bundle_dir.iterdir():
+        if item.is_file() and item.suffix.lower() != '.pt':
+            shutil.copy2(item, out_dir / item.name)
+    shutil.copy2(weights, out_dir / weights.name)
+
+    comp = cfg.get('companions')
+    comp = dict(comp) if isinstance(comp, dict) else dict(DEFAULT_COMPANIONS)
+    comp['yolo'] = weights.name
+    cfg['companions'] = comp
+    info = dict(info or {})
+    cfg['yolo'] = {
+        'file': weights.name,
+        'task': 'classify',
+        'crop': {**DEFAULT_YOLO_CROP, **(info.get('crop') or {})},
+        **{k: v for k, v in info.items() if k != 'crop'},
+    }
+    save_config(out_dir / 'config.json', cfg)
+    return out_dir
 
 
 def save_config(path, cfg):

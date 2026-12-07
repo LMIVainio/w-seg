@@ -1,11 +1,18 @@
 import napari
 import numpy as np
 from magicgui import magicgui
-from napari.utils.notifications import show_warning
+from napari.utils.notifications import show_info, show_warning
 from scipy import ndimage
 from skimage.measure import regionprops
 
-from w_seg_napari._curation_ops import inherit_parent_labels
+from w_seg_napari._curation_ops import (
+    border_table,
+    class_overlap_stats,
+    groups_by_border,
+    inherit_parent_labels,
+    merge_label_groups,
+)
+from w_seg_napari._label_inflate import grow_labels, shrink_labels, update_wall
 
 ONLY_A = 'Layer A only (threshold one layer)'
 
@@ -402,6 +409,7 @@ def create_cleanup_widget(viewer: napari.Viewer):
 
 INHERIT = 'Inherit parent labels (majority vote)'
 SUBREGIONS = 'Small regions into large labels'
+CLASSES = 'Painted classes onto the cell shapes'
 
 
 def create_label_combine_widget(viewer: napari.Viewer):
@@ -412,8 +420,8 @@ def create_label_combine_widget(viewer: napari.Viewer):
         mode={
             'label': 'Mode',
             'widget_type': 'RadioButtons',
-            'choices': [INHERIT, SUBREGIONS],
-            'value': INHERIT,
+            'choices': [CLASSES, INHERIT, SUBREGIONS],
+            'value': CLASSES,
         },
         child_layer={'label': 'Child labels (gets the new labels)'},
         parent_layer={'label': 'Parent labels (e.g. YOLO classes)'},
@@ -421,19 +429,27 @@ def create_label_combine_widget(viewer: napari.Viewer):
             'label': 'Child without parent',
             'choices': ['Keep own label', 'Set to 0'],
         },
-        output_name={'label': 'Output Name', 'value': 'inherited_labels'},
+        output_name={'label': 'Output Name', 'value': 'classifier_labels'},
     )
     def widget(
-        mode: str = INHERIT,
+        mode: str = CLASSES,
         child_layer: napari.layers.Labels = None,
         parent_layer: napari.layers.Labels = None,
         unmatched: str = 'Keep own label',
-        output_name: str = 'inherited_labels',
+        output_name: str = 'classifier_labels',
     ):
         if child_layer is None or parent_layer is None:
             return
         try:
-            if mode == INHERIT:
+            if mode == CLASSES:
+                result = inherit_parent_labels(
+                    child_layer.data, parent_layer.data, unmatched='zero'
+                )
+                stats = class_overlap_stats(
+                    child_layer.data, parent_layer.data, result
+                )
+                show_info(_class_report(stats))
+            elif mode == INHERIT:
                 result = inherit_parent_labels(
                     child_layer.data,
                     parent_layer.data,
@@ -458,19 +474,348 @@ def create_label_combine_widget(viewer: napari.Viewer):
             )
 
     def _update(value=None):
-        inherit = widget.mode.value == INHERIT
-        widget.unmatched.visible = inherit
-        if inherit:
+        mode = widget.mode.value
+        inherit = mode in (INHERIT, CLASSES)
+        widget.unmatched.visible = mode == INHERIT
+        if mode == CLASSES:
+            widget.child_layer.label = 'Cells (e.g. the corrected labels)'
+            widget.parent_layer.label = 'Painted class layer'
+            if widget.output_name.value in (
+                'inherited_labels',
+                'merged_labels_layer',
+            ):
+                widget.output_name.value = 'classifier_labels'
+        elif inherit:
             widget.child_layer.label = 'Child labels (gets the new labels)'
             widget.parent_layer.label = 'Parent labels (e.g. YOLO classes)'
-            if widget.output_name.value == 'merged_labels_layer':
+            if widget.output_name.value in (
+                'merged_labels_layer',
+                'classifier_labels',
+            ):
                 widget.output_name.value = 'inherited_labels'
         else:
             widget.child_layer.label = 'Small regions (Layer A)'
             widget.parent_layer.label = 'Large labels (Layer B)'
-            if widget.output_name.value == 'inherited_labels':
+            if widget.output_name.value in (
+                'inherited_labels',
+                'classifier_labels',
+            ):
                 widget.output_name.value = 'merged_labels_layer'
 
     widget.mode.changed.connect(_update)
     _update()
+    return widget
+
+
+def _class_report(stats):
+    """One notification text for class_overlap_stats."""
+    per = ', '.join(f'class {k}: {n}' for k, n in stats['per_class'].items())
+    text = f'{stats["n_cells"]} cells. {per or "no cell has a class"}.'
+    if stats['n_unpainted']:
+        text += (
+            f' {stats["n_unpainted"]} cells had no painted pixel (set to 0).'
+        )
+    if stats['n_mixed']:
+        text += (
+            f' {stats["n_mixed"]} cells are covered by more than one class '
+            '(the majority wins).'
+        )
+    return text
+
+
+PREVIEW_NAME = '[Preview] border merge'
+
+
+def create_border_merge_widget(viewer: napari.Viewer):
+    """Merge touching labels that share a long enough border."""
+
+    @magicgui(
+        call_button='Merge touching labels',
+        labels_layer={'label': 'Labels layer'},
+        min_border={
+            'label': 'Min border length (px)',
+            'min': 1,
+            'max': 100000,
+            'tooltip': (
+                'Two touching cells are merged when the border between them '
+                'is at least this many pixels long.'
+            ),
+        },
+        min_fraction={
+            'label': 'Min border (% of smaller cell)',
+            'min': 0.0,
+            'max': 100.0,
+            'step': 5.0,
+            'tooltip': (
+                'Also require that the border is at least this percentage '
+                "of the smaller cell's perimeter (100 = the smaller cell is "
+                'completely surrounded by the other). 0 switches it off.'
+            ),
+        },
+        max_small_area={
+            'label': 'Max area of smaller cell (px)',
+            'min': 0,
+            'max': 10000000,
+            'tooltip': (
+                'Only merge when the smaller cell is at most this large, for '
+                'example to absorb small fragments. 0 = any size.'
+            ),
+        },
+        gap={
+            'label': 'Touch tolerance (px)',
+            'min': 1,
+            'max': 10,
+            'tooltip': (
+                '1 = cells must be directly adjacent; 2 also counts a border '
+                'across a one-pixel wall, and so on.'
+            ),
+        },
+        target={
+            'label': 'Merge into',
+            'choices': ['Lowest ID', 'Highest ID', 'Largest cell'],
+        },
+        fill_holes={'label': 'Fill holes / walls between merged cells'},
+        preview_only={
+            'label': 'Preview only (do not merge)',
+            'tooltip': (
+                'Shows the groups that would be merged as a temporary layer '
+                'and reports the counts, without changing anything.'
+            ),
+        },
+        output_name={'label': 'Output Name'},
+    )
+    def widget(
+        labels_layer: napari.layers.Labels = None,
+        min_border: int = 10,
+        min_fraction: float = 0.0,
+        max_small_area: int = 0,
+        gap: int = 1,
+        target: str = 'Lowest ID',
+        fill_holes: bool = True,
+        preview_only: bool = False,
+        output_name: str = 'merged_labels',
+    ):
+        if labels_layer is None:
+            return
+        data = np.asarray(labels_layer.data)
+        if data.ndim != 2:
+            show_warning('This tool works on 2D label images.')
+            return
+        groups, pairs = groups_by_border(
+            data,
+            min_border=min_border,
+            min_fraction=min_fraction / 100.0,
+            max_small_area=max_small_area,
+            gap=gap,
+        )
+        n_touching = len(border_table(data, gap))
+        if not groups:
+            viewer.status = (
+                f'[w-seg] No pair qualifies ({n_touching} touching pairs).'
+            )
+            show_warning(
+                f'No touching pair has a border of at least {min_border} px '
+                f'under these settings ({n_touching} touching pairs found).'
+            )
+            return
+        n_cells = sum(len(g) for g in groups)
+        summary = (
+            f'{len(pairs)} of {n_touching} touching pairs qualify: '
+            f'{n_cells} cells would become {len(groups)}.'
+        )
+
+        if preview_only:
+            preview = np.zeros(data.shape, dtype=np.int32)
+            for k, ids in enumerate(groups, start=1):
+                preview[np.isin(data, ids)] = k
+            if PREVIEW_NAME in viewer.layers:
+                viewer.layers[PREVIEW_NAME].data = preview
+                viewer.layers[PREVIEW_NAME].scale = labels_layer.scale
+                viewer.layers[PREVIEW_NAME].translate = labels_layer.translate
+            else:
+                viewer.add_labels(
+                    preview,
+                    name=PREVIEW_NAME,
+                    opacity=0.7,
+                    scale=labels_layer.scale,
+                    translate=labels_layer.translate,
+                )
+            viewer.status = f'[w-seg] Preview: {summary}'
+            return
+
+        areas = np.bincount(data.ravel())
+        rule = target
+        if target == 'Largest cell':
+            # biggest cell first, then take the first id of every group
+            groups = [
+                sorted(g, key=lambda i: -areas[i] if i < len(areas) else 0)
+                for g in groups
+            ]
+            rule = 'First Selected ID'
+        result = data.copy()
+        merge_label_groups(
+            result,
+            groups,
+            rule=rule,
+            fill_holes=fill_holes,
+            close_gap=gap - 1 if fill_holes else 0,
+        )
+        if output_name in viewer.layers:
+            viewer.layers[output_name].data = result
+            viewer.layers[output_name].scale = labels_layer.scale
+            viewer.layers[output_name].translate = labels_layer.translate
+            viewer.layers[output_name].refresh()
+        else:
+            viewer.add_labels(
+                result,
+                name=output_name,
+                scale=labels_layer.scale,
+                translate=labels_layer.translate,
+            )
+        if PREVIEW_NAME in viewer.layers:
+            viewer.layers.remove(PREVIEW_NAME)
+        viewer.status = f'[w-seg] Merged: {summary}'
+
+    return widget
+
+
+INFLATE = 'Inflate (grow cells)'
+ERODE = 'Erode (shrink cells)'
+
+
+def _put_layer(viewer, name, data, like, kind):
+    """Update the layer called ``name`` or add it (never touches ``like``)."""
+    if name in viewer.layers:
+        layer = viewer.layers[name]
+        layer.data = data
+        layer.scale = like.scale
+        layer.translate = like.translate
+        layer.refresh()
+        return layer
+    if kind == 'labels':
+        return viewer.add_labels(
+            data, name=name, scale=like.scale, translate=like.translate
+        )
+    return viewer.add_image(
+        data,
+        name=name,
+        scale=like.scale,
+        translate=like.translate,
+        colormap=like.colormap.name,
+        contrast_limits=like.contrast_limits,
+    )
+
+
+def create_inflate_widget(viewer: napari.Viewer):
+    """Grow or shrink cell labels by a few pixels; the wall follows."""
+
+    @magicgui(
+        call_button='Create new layers',
+        labels_layer={'label': 'Labels layer'},
+        mode={
+            'label': 'Mode',
+            'choices': [INFLATE, ERODE],
+            'tooltip': (
+                'Inflate: every cell grows into the wall next to it, so the '
+                'walls get thinner. Erode: every cell shrinks, so the walls '
+                'get thicker. The original layers are never changed: the '
+                'result goes into new layers.'
+            ),
+        },
+        pixels={
+            'label': 'Pixels',
+            'min': 1,
+            'max': 50,
+            'tooltip': 'How many pixels every cell grows or shrinks.',
+        },
+        min_wall={
+            'label': 'Keep wall (px)',
+            'min': 1,
+            'max': 10,
+            'tooltip': (
+                'Inflate only: at least this many wall pixels always stay '
+                'between two different cells, so cells never touch and the '
+                'wall never disappears. A wall of 3 px between two cells '
+                'becomes 1 px after inflating by 1 px.'
+            ),
+        },
+        wall_layer={
+            'label': 'Wall layer (optional)',
+            'nullable': True,
+            'tooltip': (
+                'A wall mask or wall prediction (an image layer of the same '
+                'size). It gets a new layer with the same change: pixels the '
+                'cells grew into become 0, pixels the cells gave up become '
+                '1 (wall). Leave empty to change only the labels.'
+            ),
+        },
+    )
+    def widget(
+        labels_layer: napari.layers.Labels = None,
+        mode: str = INFLATE,
+        pixels: int = 1,
+        min_wall: int = 1,
+        wall_layer: napari.layers.Image = None,
+    ):
+        if labels_layer is None:
+            return
+        old = np.asarray(labels_layer.data)
+        if old.ndim != 2:
+            show_warning('This tool works on 2D label images.')
+            return
+        if wall_layer is not None and np.squeeze(wall_layer.data).shape != (
+            old.shape
+        ):
+            show_warning(
+                f'The wall layer {np.squeeze(wall_layer.data).shape} and the '
+                f'labels {old.shape} differ in size.'
+            )
+            return
+        grow = mode == INFLATE
+        suffix = f'{"inflate" if grow else "erode"}{pixels}'
+        try:
+            new = (
+                grow_labels(old, pixels, min_wall)
+                if grow
+                else shrink_labels(old, pixels)
+            )
+        except ValueError as e:
+            show_warning(str(e))
+            return
+        _put_layer(
+            viewer,
+            f'{labels_layer.name}_{suffix}',
+            new,
+            labels_layer,
+            'labels',
+        )
+        if grow:
+            text = (
+                f'{int(((old == 0) & (new > 0)).sum())} wall pixels taken by '
+                f'cells; wall {100 * (old == 0).mean():.1f}% -> '
+                f'{100 * (new == 0).mean():.1f}% of the image.'
+            )
+        else:
+            lost = len(np.setdiff1d(np.unique(old), np.unique(new)))
+            text = (
+                f'{int(((old > 0) & (new == 0)).sum())} cell pixels turned '
+                f'into wall; {lost} cells vanished.'
+            )
+        if wall_layer is not None:
+            wall = update_wall(wall_layer.data, old, new)
+            _put_layer(
+                viewer,
+                f'{wall_layer.name}_{suffix}',
+                wall,
+                wall_layer,
+                'image',
+            )
+        viewer.status = f'[w-seg] {mode}: {text}'
+        show_info(f'{mode} by {pixels} px: {text}')
+
+    def _update_visibility(value=None):
+        widget.min_wall.visible = widget.mode.value == INFLATE
+
+    widget.mode.changed.connect(_update_visibility)
+    _update_visibility()
     return widget

@@ -39,11 +39,18 @@ from skimage.segmentation import (
     relabel_sequential,
 )
 
+from w_seg_napari._busy import (
+    busy_handler,
+    clear_busy,
+    register_heavy,
+    set_busy,
+)
 from w_seg_napari._geometry import (
     label_frame_to_image_pixels,
     spatial_shape,
     world_to_data,
 )
+from w_seg_napari._model_config import DEFAULT_YOLO_CROP
 from w_seg_napari._wsegutils import (
     apply_feature_colormap,
     build_cell_contact_graph,
@@ -960,6 +967,7 @@ def measure_cell_morphology(
     radial_sym: bool = False,
     use_YOLO: bool = False,
     YOLO_weights: str = '',
+    YOLO_crop: dict = None,
     yolo_image: np.ndarray = None,
     yolo_image_scale=None,
     yolo_image_translate=None,
@@ -967,9 +975,14 @@ def measure_cell_morphology(
     labels_translate=None,
     worker=None,
     verbose: bool = True,
+    error_features: bool = False,
 ) -> pd.DataFrame:
     """
     Multithreaded batch computation of cell wall metrics for all cell labels.
+
+    error_features adds the columns of the segmentation error model
+    (`err_*`: inner wall, shared-border wall, distance-transform peaks, ...),
+    computed from the processed wall signal (walls high).
     """
     # Take a copy of labels
     labels_layer = labels_layer.copy()
@@ -1181,6 +1194,8 @@ def measure_cell_morphology(
             yield (tot_cells, tot_cells, 'Running YOLO classification....')
         print('[w-seg] Running YOLO cell-type classification...')
         yolo_model = load_yolo_model(YOLO_weights)
+        # the crop settings the classifier was trained with (bundle config)
+        crop_settings = {**DEFAULT_YOLO_CROP, **(YOLO_crop or {})}
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
         # The crops are cut from the YOLO image (the RGB image), not from the
@@ -1207,9 +1222,8 @@ def measure_cell_morphology(
             img_translation=None,
             img_scale=None,
             yolo_model=yolo_model,
-            target_size=256,
-            context_factor=2.5,
             device=device,
+            **crop_settings,
         )
         # Keep the measured values; add only the YOLO columns
         for col in df_pred.columns.difference(df_combined.columns):
@@ -1222,6 +1236,12 @@ def measure_cell_morphology(
     df_final = extract_spatial_feature_matrix(
         labels_layer, df_combined, search_radius=max_search_radius
     )
+    if error_features and len(df_final):
+        from w_seg_napari._segmentation_errors import add_error_features
+
+        df_final = add_error_features(
+            df_final, labels_layer, cell_wall_signal, pixel_spacing
+        )
 
     return df_final, labels_layer, class_map
 
@@ -1353,6 +1373,15 @@ class MorphologyWidget(QWidget):
         params_layout.addRow(self.invert_signal_cb)
         params_layout.addRow(self.show_processed_signal_cb)
         params_layout.addRow(self.radial_symmetry_cb)
+        self.error_features_cb = QCheckBox(
+            'Add segmentation-error features (err_* columns)'
+        )
+        self.error_features_cb.setToolTip(
+            'Inner wall signal, wall on the shared border, distance-transform '
+            'peaks and more: the same measurements the error model uses. '
+            'They can help the cell classifier find merged or split cells.'
+        )
+        params_layout.addRow(self.error_features_cb)
 
         params_group.setLayout(params_layout)
         layout.addWidget(params_group)
@@ -1468,6 +1497,7 @@ class MorphologyWidget(QWidget):
             self._enable_center_point_picking
         )
         self.run_btn.clicked.connect(self._on_measure_clicked)
+        register_heavy(self.run_btn)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         self.vis_btn.clicked.connect(self._on_visualize_clicked)
         self.draw_rays_btn.clicked.connect(self._on_draw_rays_clicked)
@@ -1568,6 +1598,7 @@ class MorphologyWidget(QWidget):
                     center_coords=center_coords,
                     use_YOLO=use_yolo,
                     YOLO_weights=yolo_weights,
+                    YOLO_crop=get_active_model_info().get('yolo_crop'),
                     yolo_image=yolo_data,
                     yolo_image_scale=yolo_scale,
                     yolo_image_translate=yolo_translate,
@@ -1589,8 +1620,7 @@ class MorphologyWidget(QWidget):
         self._current_worker.errored.connect(self._on_worker_errored)
 
         # 5. Update Qt UI Controls
-        self.run_btn.setEnabled(False)
-        self.run_btn.setText('Measuring...')
+        set_busy(self.run_btn, 'Measuring...')
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setText('Cancel Measurement')
 
@@ -1674,6 +1704,7 @@ class MorphologyWidget(QWidget):
     def _on_worker_finished(self):
         """Resets buttons and progress UI when worker finishes normally or aborts."""
         self._current_worker = None
+        clear_busy(self.run_btn)
         self.run_btn.setEnabled(True)
         self.run_btn.setText('Measure Cell Walls & Morphology')
         self.cancel_btn.setEnabled(False)
@@ -1687,6 +1718,7 @@ class MorphologyWidget(QWidget):
         print(f'[w-seg] Worker error occurred: {exc}')
         self._on_worker_finished()
 
+    @busy_handler('vis_btn', 'Visualizing...', lock=False)
     def _on_visualize_clicked(self):
         """Maps quantitative cell feature values onto a copy of the Labels layer using a custom colormap."""
         lbl_layer = self.labels_combo.currentData()
@@ -2072,6 +2104,7 @@ class MorphologyWidget(QWidget):
             'center_coords': self.center_coords,
             'use_YOLO': yolo is not None,
             'YOLO_weights': yolo or '',
+            'YOLO_crop': get_active_model_info().get('yolo_crop'),
         }
 
     def get_feature_extraction_config(self) -> dict:
@@ -2087,6 +2120,7 @@ class MorphologyWidget(QWidget):
             'max_rays': int(self.max_rays_spin.value()),
             'offset': float(self.offset_spin.value()),
             'radial_sym': bool(self.radial_symmetry_cb.isChecked()),
+            'error_features': bool(self.error_features_cb.isChecked()),
         }
         # print(f"[DEBUG] Feature extraction config: {fe_config}")
         return fe_config
@@ -2111,6 +2145,7 @@ class MorphologyWidget(QWidget):
             QSignalBlocker(self.max_rays_spin),
             QSignalBlocker(self.offset_spin),
             QSignalBlocker(self.radial_symmetry_cb),
+            QSignalBlocker(self.error_features_cb),
         ]
 
         if 'pixel_spacing' in config:
@@ -2131,6 +2166,8 @@ class MorphologyWidget(QWidget):
             self.max_rays_spin.setValue(int(config['max_rays']))
         if 'offset' in config:
             self.offset_spin.setValue(float(config['offset']))
+        if 'error_features' in config:
+            self.error_features_cb.setChecked(bool(config['error_features']))
         if 'radial_sym' in config:
             enabled = bool(config['radial_sym'])
             self.radial_symmetry_cb.setChecked(enabled)

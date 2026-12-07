@@ -1,8 +1,6 @@
-import json
 import os
 from typing import Any
 
-import h5py
 import joblib
 import napari
 import numpy as np
@@ -11,12 +9,13 @@ import sklearn
 import tifffile
 from qtpy.QtCore import QStandardPaths
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -24,23 +23,13 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 from scipy.ndimage import binary_dilation, generate_binary_structure
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.svm import SVC
 
 import w_seg_napari._wsegutils as w
-
-# Optional imports for advanced classifiers
-try:
-    from xgboost import XGBClassifier
-except ImportError:
-    XGBClassifier = None
-
-try:
-    from lightgbm import LGBMClassifier
-except ImportError:
-    LGBMClassifier = None
+from w_seg_napari._busy import busy, busy_handler, register_heavy
+from w_seg_napari._class_copy import copy_classes, parse_class_list
+from w_seg_napari._classifiers import SUPPORTED_CLASSIFIERS
 
 # Version of the classifier file written by CellClassifierManager.save_model
 CLASSIFIER_SCHEMA_VERSION = 2
@@ -49,42 +38,6 @@ CLASSIFIER_SCHEMA_VERSION = 2
 def _clean_extraction_config(config) -> dict:
     """Copy of a feature extraction config without non-measurement entries."""
     return {k: v for k, v in (config or {}).items() if k != 'classifier_type'}
-
-
-# Factory Registry for extensible estimator instantiation
-SUPPORTED_CLASSIFIERS = {
-    'Random Forest': lambda hp: RandomForestClassifier(
-        n_estimators=hp.get('n_estimators', 100),
-        max_depth=hp.get('max_depth', 15),
-        random_state=42,
-        n_jobs=-1,
-    ),
-    'SVM': lambda hp: SVC(
-        C=hp.get('C', 1.0),
-        kernel=hp.get('kernel', 'rbf'),
-        probability=True,
-        random_state=42,
-    ),
-}
-
-if XGBClassifier is not None:
-    SUPPORTED_CLASSIFIERS['XGBoost'] = lambda hp: XGBClassifier(
-        n_estimators=hp.get('n_estimators', 100),
-        max_depth=hp.get('max_depth', 6),
-        learning_rate=hp.get('learning_rate', 0.1),
-        random_state=42,
-        n_jobs=-1,
-        eval_metric='logloss',
-    )
-
-if LGBMClassifier is not None:
-    SUPPORTED_CLASSIFIERS['LightGBM'] = lambda hp: LGBMClassifier(
-        n_estimators=hp.get('n_estimators', 100),
-        max_depth=hp.get('max_depth', -1),
-        random_state=42,
-        n_jobs=-1,
-        verbose=-1,
-    )
 
 
 class CellClassifierManager:
@@ -436,7 +389,16 @@ class CellClassificationWidget(QWidget):
         self.current_layer_name: str = layer_name
         self.annotation_layer: napari.layers.Labels | None = None
 
+        self.annotation_source: str | None = None
+
         self._init_ui()
+        self._refresh_annot_sources()
+        if self.viewer is not None:
+            for ev in (
+                self.viewer.layers.events.inserted,
+                self.viewer.layers.events.removed,
+            ):
+                ev.connect(lambda *_: self._refresh_annot_sources())
 
         # Bind initial data if provided
         if df is not None and labels_data is not None:
@@ -487,8 +449,57 @@ class CellClassificationWidget(QWidget):
         annot_group = QGroupBox('1. Interactive Annotation')
         annot_layout = QVBoxLayout()
 
+        src_row = QHBoxLayout()
+        src_row.addWidget(QLabel('Cells from:'))
+        self.combo_annot_source = QComboBox()
+        self.combo_annot_source.setToolTip(
+            'The labels layer the class layer is made from (for example the '
+            'corrected labels). It does not need to be measured yet. For '
+            'training it must be the layer you measure afterwards.'
+        )
+        src_row.addWidget(self.combo_annot_source, stretch=1)
+        self.btn_annot_refresh = QPushButton('Refresh')
+        self.btn_annot_refresh.clicked.connect(self._refresh_annot_sources)
+        src_row.addWidget(self.btn_annot_refresh)
+        annot_layout.addLayout(src_row)
+
+        copy_row = QHBoxLayout()
+        self.chk_copy_classes = QCheckBox('Copy classes from:')
+        self.chk_copy_classes.setToolTip(
+            'Start the class layer from the classes of an existing labels '
+            'layer (for example the YOLO classes or an earlier prediction) '
+            'instead of class 1 everywhere. The layer must have the same '
+            'size as the cells. The cells are still separated where they '
+            'touch, so the fill tool paints one cell.'
+        )
+        copy_row.addWidget(self.chk_copy_classes)
+        self.combo_copy_classes = QComboBox()
+        self.combo_copy_classes.setEnabled(False)
+        copy_row.addWidget(self.combo_copy_classes, stretch=1)
+        annot_layout.addLayout(copy_row)
+
+        keep_row = QHBoxLayout()
+        keep_row.addWidget(QLabel('Keep classes:'))
+        self.edit_keep_classes = QLineEdit()
+        self.edit_keep_classes.setPlaceholderText(
+            'all, or e.g. 1,2,4 or 3-5 (other cells become unannotated)'
+        )
+        self.edit_keep_classes.setEnabled(False)
+        keep_row.addWidget(self.edit_keep_classes, stretch=1)
+        annot_layout.addLayout(keep_row)
+        self.chk_copy_classes.toggled.connect(
+            self.combo_copy_classes.setEnabled
+        )
+        self.chk_copy_classes.toggled.connect(
+            self.edit_keep_classes.setEnabled
+        )
+
         self.btn_create_annot = QPushButton('Create/Reset Manual Class Layer')
-        self.btn_create_annot.setEnabled(False)
+        self.btn_create_annot.setToolTip(
+            'Makes a class layer with the cells separated where they touch, '
+            'so a fill paints one cell. All cells start as class 1. The '
+            'measurements are only needed for training.'
+        )
         self.btn_create_annot.clicked.connect(self._on_create_annotation_layer)
         annot_layout.addWidget(self.btn_create_annot)
 
@@ -501,6 +512,17 @@ class CellClassificationWidget(QWidget):
         # --- 4. Model Training ---
         train_group = QGroupBox('2. Classifier Training')
         train_layout = QVBoxLayout()
+
+        train_src = QHBoxLayout()
+        train_src.addWidget(QLabel('Train on layer:'))
+        self.combo_train_layer = QComboBox()
+        self.combo_train_layer.setToolTip(
+            'The labels layer with the painted classes (0 = not annotated). '
+            'Each measured cell takes the majority class painted on it. The '
+            'class layer you made above is chosen automatically.'
+        )
+        train_src.addWidget(self.combo_train_layer, stretch=1)
+        train_layout.addLayout(train_src)
 
         self.btn_train = QPushButton('Train Classifier')
         self.btn_train.setEnabled(False)
@@ -540,6 +562,7 @@ class CellClassificationWidget(QWidget):
         self.btn_predict.setEnabled(False)
         self.btn_predict.setStyleSheet('font-weight: bold; padding: 6px;')
         self.btn_predict.clicked.connect(self._on_predict_classes)
+        register_heavy(self.btn_train, self.btn_predict)
         layout.addWidget(self.btn_predict)
 
         # --- 7. Save Analytics ---
@@ -572,13 +595,14 @@ class CellClassificationWidget(QWidget):
         self.btn_export_data.clicked.connect(self._on_export_analytics)
         export_layout.addWidget(self.btn_export_data)
 
-        self.btn_export_layers = QPushButton('📦 Export Napari Layers')
+        self.btn_export_layers = QPushButton('📦 Export Layers as TIFF')
+        self.btn_export_layers.setToolTip(
+            'Saves the image and labels layers as TIFF files.\n'
+            'To keep and reopen a whole working state, use Open/Save Session '
+            'in the Batch tab.'
+        )
         self.btn_export_layers.clicked.connect(self._on_export_napari_layers)
         export_layout.addWidget(self.btn_export_layers)
-
-        self.btn_import_layers = QPushButton('📂 Import Napari Layers')
-        self.btn_import_layers.clicked.connect(self._on_import_napari_layers)
-        export_layout.addWidget(self.btn_import_layers)
 
         export_group.setLayout(export_layout)
         layout.addWidget(export_group)
@@ -587,6 +611,55 @@ class CellClassificationWidget(QWidget):
         self.setLayout(layout)
 
     # Add function to refresh layer choices
+    def _refresh_annot_sources(self, *_):
+        """Fills 'Cells from' with the labels layers (not the class layers)."""
+        if self.viewer is None:
+            self.btn_create_annot.setEnabled(False)
+            return
+        keep = self.combo_annot_source.currentText()
+        self.combo_annot_source.blockSignals(True)
+        self.combo_annot_source.clear()
+        for layer in self.viewer.layers:
+            if isinstance(
+                layer, napari.layers.Labels
+            ) and not layer.name.startswith('[Class Annotations]'):
+                self.combo_annot_source.addItem(layer.name, layer)
+        for name in (keep, self.current_layer_name):
+            i = self.combo_annot_source.findText(name) if name else -1
+            if i >= 0:
+                self.combo_annot_source.setCurrentIndex(i)
+                break
+        self.combo_annot_source.blockSignals(False)
+        self.btn_create_annot.setEnabled(
+            self.combo_annot_source.count() > 0
+            or self.cached_labels_data is not None
+        )
+        self._refresh_class_layer_combos()
+
+    def _refresh_class_layer_combos(self):
+        """Fills 'Copy classes from' and 'Train on layer' with the labels
+        layers (the training one defaults to the class layer made here)."""
+        for combo, prefer in (
+            (self.combo_copy_classes, None),
+            (
+                self.combo_train_layer,
+                self.annotation_layer.name if self.annotation_layer else None,
+            ),
+        ):
+            keep = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            for layer in self.viewer.layers:
+                if isinstance(layer, napari.layers.Labels):
+                    combo.addItem(layer.name, layer)
+            for name in (keep, prefer):
+                i = combo.findText(name) if name else -1
+                if i >= 0:
+                    combo.setCurrentIndex(i)
+                    break
+            combo.blockSignals(False)
+        self.btn_train.setEnabled(self.combo_train_layer.count() > 0)
+
     def _refresh_export_layer_choices(self):
         """Populates the export dropdown with all active Napari Labels layers."""
         if self.viewer is None:
@@ -682,6 +755,7 @@ class CellClassificationWidget(QWidget):
             f'<b>Source Layer:</b> {self.current_layer_name}<br/>'
             f'<b>Bound Cells:</b> {n_cells}'
         )
+        self._refresh_annot_sources()
         self.btn_create_annot.setEnabled(True)
         self.btn_export_data.setEnabled(True)
 
@@ -691,20 +765,45 @@ class CellClassificationWidget(QWidget):
             self.btn_predict.setEnabled(True)
 
     def _on_create_annotation_layer(self):
-        if self.cached_labels_data is None:
+        layer = self.combo_annot_source.currentData()
+        if layer is not None:
+            source_name = layer.name
+            source_data = np.asarray(layer.data)
+            transform = self._lookup_source_transform(source_name)
+        elif self.cached_labels_data is not None:
+            if not self._refresh_source_transform():
+                return
+            source_name = self.current_layer_name
+            source_data = self.cached_labels_data
+            transform = getattr(self, '_source_transform', {})
+        else:
             QMessageBox.warning(
-                self, 'Warning', 'No measured labels layer bound.'
+                self, 'Warning', 'Choose a labels layer in "Cells from".'
             )
             return
-
-        if not self._refresh_source_transform():
-            return
+        self._source_transform = transform
+        self.annotation_source = source_name
 
         # Build eroded 0/1 background class template
         annot_data = self.clf_manager.create_annotation_layer_data(
-            self.cached_labels_data, erosion_steps=1
+            source_data, erosion_steps=1
         )
-        annot_layer_name = f'[Class Annotations] {self.current_layer_name}'
+        if self.chk_copy_classes.isChecked():
+            src = self.combo_copy_classes.currentData()
+            if src is None:
+                QMessageBox.warning(
+                    self, 'Warning', 'Choose the layer to copy classes from.'
+                )
+                return
+            try:
+                keep = parse_class_list(self.edit_keep_classes.text())
+                annot_data = copy_classes(
+                    annot_data, np.asarray(src.data), keep
+                )
+            except ValueError as e:
+                QMessageBox.warning(self, 'Copy classes', str(e))
+                return
+        annot_layer_name = f'[Class Annotations] {source_name}'
 
         # If annotation layer already exists in Napari, replace or select it
         if self.viewer is not None:
@@ -728,19 +827,49 @@ class CellClassificationWidget(QWidget):
             self.lbl_annot_status.setText(
                 f'Class Layer: <i>{annot_layer_name}</i>'
             )
-            self.btn_train.setEnabled(True)
+            self._refresh_class_layer_combos()
+            i = self.combo_train_layer.findText(annot_layer_name)
+            if i >= 0:
+                self.combo_train_layer.setCurrentIndex(i)
 
+    @busy_handler('btn_train', 'Training...')
     def _on_train_model(self):
+        train_layer = self.combo_train_layer.currentData()
         if (
-            self.annotation_layer is None
+            train_layer is None
             or self.cached_labels_data is None
             or self.cached_df is None
         ):
             QMessageBox.warning(
                 self,
                 'Warning',
-                'Annotation layer or spatial feature matrix is missing.',
+                'Choose the layer with the painted classes and measure the '
+                'cells (Cell Morphology tab) first.',
             )
+            return
+        if np.shape(train_layer.data) != self.cached_labels_data.shape:
+            QMessageBox.warning(
+                self,
+                'Warning',
+                'The class layer and the measured labels have different '
+                'sizes. Use a layer made from the layer you measured.',
+            )
+            return
+        if (
+            self.annotation_layer is not None
+            and train_layer.name == self.annotation_layer.name
+            and self.annotation_source
+            and self.annotation_source != self.current_layer_name
+            and QMessageBox.question(
+                self,
+                'Different labels layer',
+                f'The class layer was made from "{self.annotation_source}" '
+                f'but the cells were measured on "{self.current_layer_name}". '
+                'Each cell takes the class painted on its pixels, so this '
+                'only works when both have the same cells.\n\nTrain anyway?',
+            )
+            != QMessageBox.Yes
+        ):
             return
 
         try:
@@ -753,7 +882,7 @@ class CellClassificationWidget(QWidget):
 
             X, y, _ = self.clf_manager.extract_training_data(
                 labels_layer=self.cached_labels_data,
-                annotation_layer=self.annotation_layer.data,
+                annotation_layer=np.asarray(train_layer.data),
                 df_spatial_features=self.cached_df,
             )
 
@@ -792,6 +921,7 @@ class CellClassificationWidget(QWidget):
         except (OSError, RuntimeError, ValueError, TypeError) as e:
             QMessageBox.critical(self, 'Training Error', str(e))
 
+    @busy_handler('btn_predict', 'Predicting classes...')
     def _on_predict_classes(self):
         if not self.clf_manager.is_trained:
             QMessageBox.warning(
@@ -1075,7 +1205,8 @@ class CellClassificationWidget(QWidget):
             return
 
         try:
-            self.export_analytics_data(filepath)
+            with busy(self.btn_export_data, 'Exporting...', lock=False):
+                self.export_analytics_data(filepath)
             QMessageBox.information(
                 self,
                 'Export Successful',
@@ -1085,73 +1216,6 @@ class CellClassificationWidget(QWidget):
             QMessageBox.critical(
                 self, 'Export Failed', f'Failed to save file:\n{str(e)}'
             )
-
-    def export_to_h5(self, save_path: str) -> int:
-        """Handler: Extracts current viewer layers into a payload and forwards it to the headless HDF5 exporter."""
-        if self.viewer is None or len(self.viewer.layers) == 0:
-            return 0
-
-        layers_payload = []
-
-        for layer in self.viewer.layers:
-            layer_type = layer._type_string
-            base_meta = {
-                'opacity': float(layer.opacity),
-                'scale': list(layer.scale),
-                'visible': bool(layer.visible),
-                'blending_mode': str(layer.blending),
-            }
-
-            if isinstance(layer, (napari.layers.Image, napari.layers.Labels)):
-                meta = base_meta.copy()
-                meta['colormap'] = getattr(
-                    layer.colormap, 'name', str(layer.colormap)
-                )
-
-                if layer_type == 'image':
-                    meta['rgb'] = bool(getattr(layer, 'rgb', False))
-
-                elif layer_type == 'labels':
-                    color_dict = None
-                    if (
-                        hasattr(layer.colormap, 'color_dict')
-                        and layer.colormap.color_dict
-                    ):
-                        color_dict = layer.colormap.color_dict
-                    elif (
-                        hasattr(layer, 'color')
-                        and isinstance(layer.color, dict)
-                        and layer.color
-                    ):
-                        color_dict = layer.color
-
-                    if color_dict is not None:
-                        meta['custom_label_colors'] = color_dict
-
-                layers_payload.append(
-                    {
-                        'name': layer.name,
-                        'type': layer_type,
-                        'data': layer.data,
-                        'metadata': meta,
-                    }
-                )
-
-            elif isinstance(layer, napari.layers.Shapes):
-                meta = base_meta.copy()
-                meta['shape_types'] = layer.shape_types
-
-                layers_payload.append(
-                    {
-                        'name': layer.name,
-                        'type': layer_type,
-                        'shapes_data': layer.data,
-                        'metadata': meta,
-                    }
-                )
-
-        # Delegate execution to headless utility
-        return w.export_layers_to_h5(layers_payload, save_path)
 
     def export_to_tiff_dir(self, dirpath: str) -> int:
         """Headless exporter: Saves all Image/Labels layers as individual TIFF files.
@@ -1224,272 +1288,38 @@ class CellClassificationWidget(QWidget):
         return exported_count
 
     def _on_export_napari_layers(self):
-        """Interactive GUI button callback."""
+        """Interactive GUI button callback: all image/labels layers to TIFF files."""
         if self.viewer is None or len(self.viewer.layers) == 0:
             QMessageBox.warning(
                 self, 'Export Error', 'No Napari viewer or layers available.'
             )
             return
 
-        shortest_name = min(
-            (layer.name for layer in self.viewer.layers),
-            key=len,
-            default='napari_layers_export',
-        )
-
-        items = ['HDF5 Single File (.h5)', 'Individual TIFF Files (.tif)']
-        item, ok = QInputDialog.getItem(
-            self, 'Export Format', 'Select export format:', items, 0, False
-        )
-        if not ok or not item:
-            return
-
         docs_dir = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.DocumentsLocation
         )
         default_dir = os.path.join(docs_dir, 'napari_layers_export')
 
         try:
-            # OPTION A: HDF5 Export
-            if 'HDF5' in item:
-                save_path, _ = QFileDialog.getSaveFileName(
-                    self,
-                    'Save Napari Project Session',
-                    os.path.join(
-                        default_dir, f'{shortest_name}_segmentation_session.h5'
-                    ),
-                    'HDF5 Files (*.h5 *.hdf5)',
-                )
-                if not save_path:
-                    return
+            dirpath = QFileDialog.getExistingDirectory(
+                self,
+                'Select Directory to Export Napari Layers',
+                default_dir,
+                QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+            )
+            if not dirpath:
+                return
 
-                count = self.export_to_h5(save_path)
-                QMessageBox.information(
-                    self,
-                    'Export Successful',
-                    f'Successfully saved {count} layer(s) to HDF5 file:<br/><code>{save_path}</code>',
-                )
-
-            # OPTION B: TIFF Directory Export
-            else:
-                dirpath = QFileDialog.getExistingDirectory(
-                    self,
-                    'Select Directory to Export Napari Layers',
-                    default_dir,
-                    QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
-                )
-                if not dirpath:
-                    return
-
+            with busy(self.btn_export_layers, 'Exporting...', lock=False):
                 exported_count = self.export_to_tiff_dir(dirpath)
-                QMessageBox.information(
-                    self,
-                    'Export Successful',
-                    f'{exported_count} layer(s) exported successfully to:<br/><code>{dirpath}</code>',
-                )
-
+            QMessageBox.information(
+                self,
+                'Export Successful',
+                f'{exported_count} layer(s) exported successfully to:<br/><code>{dirpath}</code>',
+            )
         except (RuntimeError, ValueError, TypeError, OSError) as e:
             QMessageBox.critical(
                 self, 'Export Failed', f'Failed to export layers:\n{str(e)}'
-            )
-
-    def import_h5_file(self, file_path: str) -> int:
-        """
-        Headless loader method: Reads an HDF5 session file and rebuilds napari layers.
-        Returns the number of imported layers.
-        """
-        if self.viewer is None or not os.path.isfile(file_path):
-            return 0
-
-        layers_to_import = []
-
-        with h5py.File(file_path, 'r') as h5f:
-            for key in h5f:
-                item = h5f[key]
-
-                # Retrieve layer metadata
-                order = int(item.attrs.get('order', 0))
-                layer_type = item.attrs.get('layer_type', 'image')
-                opacity = float(item.attrs.get('opacity', 1.0))
-                scale = item.attrs.get('scale', None)
-                visible = bool(item.attrs.get('visible', True))
-                blending = item.attrs.get('blending_mode', 'translucent')
-
-                if scale is not None:
-                    scale = tuple(scale)
-
-                # Load Shape layer Group
-                if layer_type == 'shapes' and isinstance(item, h5py.Group):
-                    shape_types = json.loads(
-                        item.attrs.get('shape_types', '[]')
-                    )
-                    shapes_data = []
-                    if 'shapes_data' in item:
-                        s_group = item['shapes_data']
-                        sorted_keys = sorted(
-                            s_group.keys(),
-                            key=lambda x: (
-                                int(x.split('_')[-1]) if '_' in x else 0
-                            ),
-                        )
-                        for s_key in sorted_keys:
-                            shapes_data.append(s_group[s_key][()])
-
-                    layers_to_import.append(
-                        {
-                            'order': order,
-                            'name': key,
-                            'data': shapes_data,
-                            'layer_type': 'shapes',
-                            'shape_type': shape_types,
-                            'opacity': opacity,
-                            'scale': scale,
-                            'visible': visible,
-                            'blending_mode': blending,
-                        }
-                    )
-
-                # Load Image or Labels Data
-                elif isinstance(item, h5py.Dataset):
-                    data = item[()]
-                    is_rgb = bool(item.attrs.get('rgb', False))
-                    colormap = item.attrs.get('colormap', 'gray')
-
-                    custom_label_colors = None
-                    if 'custom_label_colors' in item.attrs:
-                        try:
-                            raw_colors = json.loads(
-                                item.attrs['custom_label_colors']
-                            )
-                            custom_label_colors = {
-                                int(k): v for k, v in raw_colors.items()
-                            }
-                        except (json.JSONDecodeError, ValueError):
-                            custom_label_colors = None
-
-                    if (
-                        not is_rgb
-                        and data.ndim >= 3
-                        and data.shape[-1] in (3, 4)
-                        and data.dtype == np.uint8
-                    ):
-                        is_rgb = True
-
-                    layers_to_import.append(
-                        {
-                            'order': order,
-                            'name': key,
-                            'data': data,
-                            'layer_type': layer_type,
-                            'opacity': opacity,
-                            'blending_mode': blending,
-                            'colormap': colormap,
-                            'custom_label_colors': custom_label_colors,
-                            'scale': scale,
-                            'visible': visible,
-                            'is_rgb': is_rgb,
-                        }
-                    )
-
-        # Sort layers by saved order in ascending index
-        layers_to_import.sort(key=lambda x: x['order'])
-
-        # Add layers sequentially to the viewer
-        for item in layers_to_import:
-            ltype = item['layer_type']
-
-            if ltype == 'labels' or (
-                ltype != 'shapes'
-                and np.issubdtype(item['data'].dtype, np.integer)
-                and not item['is_rgb']
-            ):
-                labels_kwargs = {
-                    'name': item['name'],
-                    'opacity': item['opacity'],
-                    'scale': item['scale'],
-                    'visible': item['visible'],
-                    'blending': item['blending_mode'],
-                }
-
-                if item.get('custom_label_colors'):
-                    from napari.utils.colormaps import DirectLabelColormap
-
-                    labels_kwargs['colormap'] = DirectLabelColormap(
-                        color_dict=item['custom_label_colors'],
-                        default_color=(0.0, 0.0, 0.0, 0.0),
-                    )
-                elif item.get('colormap') and item['colormap'] not in (
-                    'label_colormap',
-                    'custom',
-                    'gray',
-                ):
-                    try:
-                        labels_kwargs['colormap'] = item['colormap']
-                    except Exception:
-                        pass
-
-                self.viewer.add_labels(item['data'], **labels_kwargs)
-
-            elif ltype == 'shapes':
-                self.viewer.add_shapes(
-                    item['data'],
-                    shape_type=item['shape_type'],
-                    name=item['name'],
-                    opacity=item['opacity'],
-                    scale=item['scale'],
-                    visible=item['visible'],
-                    blending=item['blending_mode'],
-                )
-
-            else:
-                self.viewer.add_image(
-                    item['data'],
-                    name=item['name'],
-                    opacity=item['opacity'],
-                    scale=item['scale'],
-                    visible=item['visible'],
-                    blending=item['blending_mode'],
-                    colormap=item['colormap'],
-                    rgb=item['is_rgb'],
-                )
-
-        return len(layers_to_import)
-
-    def _on_import_napari_layers(self):
-        """Interactive GUI button callback."""
-        if self.viewer is None:
-            QMessageBox.warning(
-                self, 'Import Error', 'No Napari viewer instance available.'
-            )
-            return
-
-        docs_dir = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DocumentsLocation
-        )
-        default_dir = os.path.join(docs_dir, 'napari_layers_export')
-
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            'Import Napari Session (HDF5)',
-            default_dir,
-            'HDF5 Files (*.h5 *.hdf5)',
-        )
-
-        if not file_path:
-            return
-
-        try:
-            count = self.import_h5_file(file_path)
-            QMessageBox.information(
-                self,
-                'Import Successful',
-                f'Successfully restored {count} layer(s) in original order from:<br/><code>{file_path}</code>',
-            )
-        except (RuntimeError, ValueError, TypeError, OSError) as e:
-            QMessageBox.critical(
-                self,
-                'Import Failed',
-                f'Failed to import session file:\n{str(e)}',
             )
 
     def _extract_classes_from_layer(

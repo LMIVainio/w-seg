@@ -19,14 +19,19 @@ from qtpy.QtWidgets import (
 
 import w_seg_napari._wsegutils as w
 from w_seg_napari._batch_widget import BatchTabWidget
+from w_seg_napari._busy import busy_handler, register_heavy
 from w_seg_napari._cell_classification_widget import CellClassificationWidget
 from w_seg_napari._combine_layers_widget import (
     create_blend_widget,
+    create_border_merge_widget,
     create_cleanup_widget,
+    create_inflate_widget,
     create_label_combine_widget,
 )
 from w_seg_napari._gasp_widget import GaspWidget
+from w_seg_napari._label_selector_widget import LabelSelectorWidget
 from w_seg_napari._morphology_widget import MorphologyWidget
+from w_seg_napari._review_widget import ReviewFlaggedWidget
 from w_seg_napari._ROI_selection_widget import (
     LineLabelSelectionWidget,
     ROISelectionWidget,
@@ -89,9 +94,6 @@ class Tab1Pipeline(QScrollArea):
         model_group = QGroupBox('Model & Weights Selection')
         layout = QVBoxLayout()
 
-        self.combo_generator = QComboBox()
-        self.combo_generator.addItems(['W-seg'])
-
         self.combo_weights = QComboBox()
         self._populate_weights()
 
@@ -116,10 +118,9 @@ class Tab1Pipeline(QScrollArea):
         )
 
         self.btn_reload.clicked.connect(self._on_reload_clicked)
+        register_heavy(self.btn_reload)
 
-        layout.addWidget(QLabel('Generator Architecture:'))
-        layout.addWidget(self.combo_generator)
-        layout.addWidget(QLabel('Staining Weights:'))
+        layout.addWidget(QLabel('Model:'))
         layout.addWidget(self.combo_weights)
         layout.addWidget(self.btn_browse)
         layout.addWidget(self.btn_zip)
@@ -127,25 +128,39 @@ class Tab1Pipeline(QScrollArea):
         layout.addWidget(self.status_label)
         model_group.setLayout(layout)
 
-        # Trigger default model load on init
-        self._on_reload_clicked()
+        self._load_default_model()
         return model_group
 
+    @staticmethod
+    def _model_label(name):
+        return w.MODEL_ZIP_LABELS.get(name, name)
+
     def _populate_weights(self):
-        """Old-style weights (downloaded by name) plus bundles found in ~/.wseg_models."""
+        """Models installed in ~/.wseg_models, then released models not yet downloaded."""
         self.combo_weights.blockSignals(True)
         self.combo_weights.clear()
-        for w_name in w.WEIGHT_URL_MAP:
-            self.combo_weights.addItem(w_name, userData=w_name)
         installed = {name for name, _ in w.list_local_bundles()}
         for name, folder in w.list_local_bundles():
-            self.combo_weights.addItem(f'[bundle] {name}', userData=folder)
+            self.combo_weights.addItem(
+                self._model_label(name), userData=folder
+            )
         for name in w.MODEL_ZIP_URL_MAP:
-            if name not in installed:  # downloaded on first use
+            if name not in installed:  # downloaded when it is first loaded
                 self.combo_weights.addItem(
-                    f'[download] {name}', userData=f'zip:{name}'
+                    f'{self._model_label(name)} [download]',
+                    userData=f'zip:{name}',
                 )
         self.combo_weights.blockSignals(False)
+
+    def _load_default_model(self):
+        """Loads the first installed model; never downloads on its own."""
+        if str(self.combo_weights.currentData()).startswith('zip:'):
+            self.status_label.setText(
+                f'Device: {self.device.type.upper()} | No model installed. '
+                'Pick one and press Load (it is downloaded first, ~200 MB).'
+            )
+            return
+        self._on_reload_clicked()
 
     def _on_browse_bundle(self):
         start = w.BUNDLE_DIR if w.BUNDLE_DIR.is_dir() else Path.home()
@@ -184,14 +199,27 @@ class Tab1Pipeline(QScrollArea):
     def _select_bundle(self, folder):
         """Selects a bundle folder in the dropdown (adding it if needed) and loads it."""
         self._populate_weights()
-        label = f'[bundle] {Path(folder).name}'
-        index = self.combo_weights.findText(label)
+        index = self.combo_weights.findData(str(folder))
         if index == -1:
-            self.combo_weights.addItem(label, userData=str(folder))
-            index = self.combo_weights.findText(label)
+            self.combo_weights.addItem(
+                self._model_label(Path(folder).name), userData=str(folder)
+            )
+            index = self.combo_weights.findData(str(folder))
         self.combo_weights.setCurrentIndex(index)
         self._on_reload_clicked()
 
+    def unload_model(self):
+        """Drops the loaded model so that its GPU memory can be released."""
+        self.model_state['generator'] = None
+        if hasattr(self, 'w_net_widget'):
+            self.w_net_widget.generator = None
+        self.loaded_weights = 'No weights loaded'
+        self.status_label.setText(
+            f'Device: {self.device.type.upper()} | Model unloaded for '
+            'training. Select a model and reload it afterwards.'
+        )
+
+    @busy_handler('btn_reload', 'Loading model...')
     def _on_reload_clicked(self):
         selected_weight_identifier = (
             self.combo_weights.currentData()
@@ -347,12 +375,23 @@ class Tab3Curation(QScrollArea):
         self.blend_widget = create_blend_widget(self.viewer)
         self.cleanup_widget = create_cleanup_widget(self.viewer)
         self.label_combine_widget = create_label_combine_widget(self.viewer)
+        self.border_merge_widget = create_border_merge_widget(self.viewer)
+        self.inflate_widget = create_inflate_widget(self.viewer)
 
         layout.addWidget(self.curation_panel)
+        self.review = ReviewFlaggedWidget(self.viewer)
+        layout.addWidget(self.review)
+        self.selector = LabelSelectorWidget(self.viewer)
+        layout.addWidget(self.selector)
         for title, tool in (
             ('Combine / threshold images', self.blend_widget),
             ('Remove unconnected noise', self.cleanup_widget),
             ('Combine labels layers', self.label_combine_widget),
+            (
+                'Merge touching labels by border length',
+                self.border_merge_widget,
+            ),
+            ('Inflate / erode labels', self.inflate_widget),
         ):
             box = QGroupBox(title)
             box_layout = QVBoxLayout(box)
@@ -364,10 +403,14 @@ class Tab3Curation(QScrollArea):
 
     def refresh_layer_choices(self):
         """Refreshes the layer dropdowns of all tools in this tab."""
+        self.review.refresh_layer_choices()
+        self.selector.refresh_layer_choices()
         for tool in (
             self.blend_widget,
             self.cleanup_widget,
             self.label_combine_widget,
+            self.border_merge_widget,
+            self.inflate_widget,
         ):
             for name in (
                 'layer_a',
@@ -375,6 +418,8 @@ class Tab3Curation(QScrollArea):
                 'clean_target_layer',
                 'child_layer',
                 'parent_layer',
+                'labels_layer',
+                'wall_layer',
             ):
                 if hasattr(tool, name):
                     getattr(tool, name).reset_choices()

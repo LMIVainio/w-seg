@@ -6,7 +6,7 @@ Design:
      denoise, LAB + HSV-derived channels) and cached on disk as a [H, W, 6]
      float16 .npy. Training and inference share exactly this code.
   2. The Dataset then only crops from the cached array (memory-mapped),
-     resizes, flips/rotates, applies mild photometric augmentation to the
+     resizes, flips/rotates, applies photometric augmentation (mild or strong) to the
      IMAGE ONLY, and builds targets from the annotation planes.
   3. Affinity targets follow an arbitrary list of (dy, dx) offsets (see
      wseg_config.py), so ranges and directions are configuration, not code.
@@ -17,7 +17,8 @@ undone by it. Here it simulates the residual variation that remains.
 
 Returned sample (all channels-last), with n = len(offsets):
     x : [T, T, 6]      float32, about [-1, 1]
-    y : [T, T, 1 + n]  channel 0 = wall mask, channels 1..n = affinities
+    y : [T, T, 1 + n (+ 4)]  channel 0 = wall mask, channels 1..n = affinities,
+        and with a geometry head 4 more: edge distance, dir_y, dir_x, skeleton
     w : [T, T, 1]      EDT wall weight map
 
 Source TIFF layout: planar stack of any numeric dtype; planes 0-2 = RGB with
@@ -34,11 +35,17 @@ import kornia.color as K_color
 import numpy as np
 import tifffile
 import torch
+from scipy import ndimage as ndi
 from skimage.transform import resize
 from torch.utils.data import Dataset
 
 from w_seg_napari._model_config import DEFAULT_RANGES, make_offsets
-from w_seg_napari._training.targets import compute_affinities, edt_weights
+from w_seg_napari._training.targets import (
+    centreline_boost,
+    compute_affinities,
+    compute_geometry,
+    edt_weights,
+)
 
 COARSE = 8  # block size of the coarse tissue map
 N_CHANNELS = 6
@@ -47,6 +54,18 @@ N_CHANNELS = 6
 # =====================================================================
 # Whole-slide preprocessing
 # =====================================================================
+def open_stack(path):
+    """The (planes, H, W) stack of a tif: memory-mapped when the file allows it.
+
+    Compressed tifs cannot be memory-mapped; those are read into memory instead
+    (fine for training slides of a few hundred MB).
+    """
+    try:
+        return tifffile.memmap(path)
+    except ValueError:
+        return tifffile.imread(path)
+
+
 def detect_rgb_scale(rgb_planes, step=50):
     """
     255.0 if the RGB planes hold values 0..255 (uint8 or float32 alike),
@@ -170,7 +189,7 @@ def ensure_slide_cache(
         return out_path
 
     os.makedirs(cache_dir, exist_ok=True)
-    stack = tifffile.memmap(tif_path)
+    stack = open_stack(tif_path)
     _, H, W = stack.shape
     print(f'Building preprocessed cache for {stem} ({H}x{W}) ...')
 
@@ -233,8 +252,83 @@ def ensure_wall_map(tif_path, cache_dir):
     ) >= os.path.getmtime(tif_path):
         return out_path
     os.makedirs(cache_dir, exist_ok=True)
-    np.save(out_path, coarse_wall_map(tifffile.memmap(tif_path)[3]))
+    np.save(out_path, coarse_wall_map(open_stack(tif_path)[3]))
     return out_path
+
+
+# =====================================================================
+# Photometric augmentation
+# =====================================================================
+AUG_STRENGTHS = ('mild', 'strong')
+
+
+def _rotate_pair(x, c0, angle):
+    """Rotate channel pair (c0, c0+1) by `angle` radians (a hue shift)."""
+    cos, sin = math.cos(angle), math.sin(angle)
+    u, v = x[..., c0].copy(), x[..., c0 + 1].copy()
+    x[..., c0] = u * cos - v * sin
+    x[..., c0 + 1] = u * sin + v * cos
+
+
+def photometric_jitter(x, rng, strength='mild'):
+    """
+    Image-only colour / contrast / sharpness jitter on a [T, T, 6] float32
+    array in the cached channel layout (L, a, b, s*cos h, s*sin h, V).
+    Changes x in place and returns it clipped to [-1, 1].
+
+    'mild'   small gain/bias on L and V, a small colour shift, a little noise.
+    'strong' also simulates what differs between slides and scanners:
+               gamma and contrast of L and V,
+               stain strength (saturation) and white balance (a, b shifts),
+               a hue rotation, applied consistently to (a, b) and to the
+               chroma pair so the two colour descriptions never disagree,
+               blur (out-of-focus) and unsharp masking (over-sharpened).
+    """
+    if strength not in AUG_STRENGTHS:
+        raise ValueError(
+            f'strength must be one of {AUG_STRENGTHS}, got {strength!r}'
+        )
+    if strength == 'mild':
+        gain = rng.uniform(0.85, 1.15)
+        bias = rng.uniform(-0.10, 0.10)
+        for c in (0, 5):  # luminance-like channels: L and V
+            x[..., c] = x[..., c] * gain + bias
+        x[..., 1:5] += rng.normal(0.0, 0.03, size=4).astype(np.float32)
+        x += rng.standard_normal(x.shape, dtype=np.float32) * rng.uniform(
+            0.0, 0.03
+        )
+        return np.clip(x, -1.0, 1.0)
+
+    # --- gamma, contrast and brightness of the luminance channels ----------
+    gamma = math.exp(rng.uniform(-0.4, 0.4))
+    gain = rng.uniform(0.7, 1.3)
+    bias = rng.uniform(-0.15, 0.15)
+    for c in (0, 5):
+        u = np.clip((x[..., c] + 1.0) * 0.5, 0.0, 1.0) ** gamma
+        x[..., c] = (u * 2.0 - 1.0) * gain + bias
+
+    # --- stain strength, hue rotation, white balance -----------------------
+    sat = rng.uniform(0.7, 1.3)
+    angle = rng.uniform(-0.25, 0.25)
+    x[..., 1:5] *= sat
+    _rotate_pair(x, 1, angle)  # (a, b)
+    _rotate_pair(x, 3, angle)  # (s cos h, s sin h)
+    x[..., 1:3] += rng.normal(0.0, 0.05, size=2).astype(np.float32)
+    x[..., 3:5] += rng.normal(0.0, 0.05, size=2).astype(np.float32)
+
+    # --- sharpness -----------------------------------------------------------
+    r = rng.random()
+    if r < 0.4:  # out of focus
+        sigma = rng.uniform(0.5, 1.8)
+        x = ndi.gaussian_filter(x, sigma=(sigma, sigma, 0))
+    elif r < 0.6:  # over-sharpened
+        blurred = ndi.gaussian_filter(x, sigma=(1.5, 1.5, 0))
+        x = x + rng.uniform(0.5, 1.5) * (x - blurred)
+
+    x += rng.standard_normal(x.shape, dtype=np.float32) * rng.uniform(
+        0.0, 0.05
+    )
+    return np.clip(x, -1.0, 1.0).astype(np.float32, copy=False)
 
 
 # =====================================================================
@@ -267,6 +361,7 @@ class LargeTiffCellDataset(Dataset):
         samples_per_epoch=1000,
         augment=True,
         photometric=True,
+        photometric_strength='mild',
         scale_range=(0.8, 1.2),
         seed=None,
         enable_lab=True,
@@ -276,6 +371,8 @@ class LargeTiffCellDataset(Dataset):
         sigma=5.0,
         tissue_bias=0.0,
         min_tissue=0.05,
+        geometry=None,
+        skel_boost=0.0,
     ):
         if photometric and not enable_lab:
             raise ValueError(
@@ -298,10 +395,20 @@ class LargeTiffCellDataset(Dataset):
         self.samples_per_epoch = samples_per_epoch
         self.augment = augment
         self.photometric = photometric
+        if photometric_strength not in AUG_STRENGTHS:
+            raise ValueError(
+                f'photometric_strength must be one of {AUG_STRENGTHS}'
+            )
+        self.photometric_strength = photometric_strength
         self.scale_range = scale_range
         self.seed = seed
         self.w0, self.sigma = w0, sigma
+        # extra weight (1 + skel_boost) on the centre line of the walls
+        self.skel_boost = skel_boost
         self.tissue_bias = tissue_bias
+        # None = no geometry targets; or a dict of compute_geometry options
+        # (the 'geometry' block of the model config).
+        self.geometry = geometry
         self.min_tissue = min_tissue
 
         paths = sorted(
@@ -369,23 +476,14 @@ class LargeTiffCellDataset(Dataset):
 
     def _slide(self, i):
         if i not in self._open:
-            stack = tifffile.memmap(self.slides[i]['tif'])
+            stack = open_stack(self.slides[i]['tif'])
             x6 = np.load(self.slides[i]['cache'], mmap_mode='r')
             self._open[i] = (x6, stack[3], stack[4])
         return self._open[i]
 
     def _photometric(self, x, rng):
-        """Mild, image-only jitter on a [T, T, 6] float32 array (in place)."""
-        gain = rng.uniform(0.85, 1.15)
-        bias = rng.uniform(-0.10, 0.10)
-        for c in (0, 5):  # luminance-like channels: L and V
-            x[..., c] = x[..., c] * gain + bias
-        x[..., 1:5] += rng.normal(0.0, 0.03, size=4).astype(
-            np.float32
-        )  # colour shift
-        noise_sigma = rng.uniform(0.0, 0.03)
-        x += rng.standard_normal(x.shape, dtype=np.float32) * noise_sigma
-        return np.clip(x, -1.0, 1.0)
+        """Image-only jitter on a [T, T, 6] float32 array (see photometric_jitter)."""
+        return photometric_jitter(x, rng, self.photometric_strength)
 
     def __getitem__(self, idx):
         rng = (
@@ -456,12 +554,24 @@ class LargeTiffCellDataset(Dataset):
         if self.augment and self.photometric:
             x6 = self._photometric(x6, rng)
 
-        target = np.concatenate(
-            [wall[..., None].astype(np.float32), aff], axis=-1
-        )
-        weights = edt_weights(wall, self.w0, self.sigma)[
-            ..., None
-        ]  # [T, T, 1]
+        parts = [wall[..., None].astype(np.float32), aff]
+        if self.geometry is not None:
+            g = self.geometry
+            parts.append(
+                compute_geometry(
+                    inst,
+                    T,
+                    pad,
+                    skeleton_width=g.get('skeleton_width', 2),
+                    skeleton_min_rel=g.get('skeleton_min_rel', 0.2),
+                    min_edge_distance=g.get('min_edge_distance', 2.0),
+                )
+            )
+        target = np.concatenate(parts, axis=-1)
+        weights = edt_weights(wall, self.w0, self.sigma)
+        if self.skel_boost > 0:
+            weights = weights * centreline_boost(wall, self.skel_boost)
+        weights = weights[..., None]  # [T, T, 1]
         return (
             torch.from_numpy(x6),
             torch.from_numpy(target),
