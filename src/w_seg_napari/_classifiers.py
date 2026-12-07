@@ -127,3 +127,34 @@ class TextLabelClassifier:
         out = np.zeros((len(raw), len(self.classes_)))
         out[:, self.estimator_classes_.astype(int)] = raw
         return out
+
+
+def read_classifier_file(path):
+    """
+    Opens a saved cell classifier and returns its payload (a dict).
+
+    A scikit-learn model can only be read by the scikit-learn version that
+    saved it; every way that can go wrong is turned into a ValueError that
+    says so.
+    """
+    import joblib
+    import sklearn
+
+    try:
+        payload = joblib.load(path)
+    except Exception as e:  # unreadable, or written by another version
+        import numpy
+
+        raise ValueError(
+            f'Cannot read the classifier {path}: {type(e).__name__}: {e}\n\n'
+            'If the file is fine, this is most likely a version mismatch: a '
+            'scikit-learn model can only be read by the scikit-learn version '
+            f'that saved it. Installed here: scikit-learn {sklearn.__version__}, '
+            f'numpy {numpy.__version__}. Install the versions it was trained '
+            'with, or train the classifier again.'
+        ) from e
+    if not isinstance(payload, dict) or 'pipeline' not in payload:
+        raise ValueError(
+            'This file is not a w-seg classifier (no pipeline found).'
+        )
+    return payload

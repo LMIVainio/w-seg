@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 
 import napari
-from qtpy.QtCore import QSize, Qt
+from qtpy.QtCore import QSize, Qt, Signal
 from qtpy.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -18,6 +18,7 @@ from qtpy.QtWidgets import (
 )
 
 import w_seg_napari._wsegutils as w
+from w_seg_napari import _example_data as ex
 from w_seg_napari._batch_widget import BatchTabWidget
 from w_seg_napari._busy import busy_handler, register_heavy
 from w_seg_napari._cell_classification_widget import CellClassificationWidget
@@ -45,6 +46,8 @@ from w_seg_napari._wsegutils import CurationWidget
 
 
 class Tab1Pipeline(QScrollArea):
+    example_requested = Signal()  # the "open example" button was pressed
+
     def __init__(self, viewer: napari.Viewer, parent=None):
         super().__init__(parent)
         self.viewer = viewer
@@ -75,6 +78,7 @@ class Tab1Pipeline(QScrollArea):
         self.superpixel_widget = SuperpixelWidget(viewer=self.viewer)
         self.gasp_widget = GaspWidget(viewer=self.viewer)
 
+        layout.addWidget(self._build_example_group())
         layout.addWidget(self._build_model_group())
         layout.addWidget(self.w_net_widget)
         layout.addWidget(self.superpixel_widget)
@@ -89,6 +93,21 @@ class Tab1Pipeline(QScrollArea):
         if sys.platform == 'win32':
             return QSize(400, 1200)
         return super().sizeHint()
+
+    def _build_example_group(self) -> QGroupBox:
+        group = QGroupBox('Example data')
+        layout = QVBoxLayout()
+        self.btn_example = QPushButton('Open example image (Arabidopsis root)')
+        self.btn_example.setToolTip(
+            'Opens an Arabidopsis root cross section that goes with the '
+            'Arabidopsis root model, and asks if you also want to load the '
+            'example cell classifier (tab 4). Pick the model '
+            f'"{ex.MODEL_HINT}" below and load it to try the pipeline.'
+        )
+        self.btn_example.clicked.connect(self.example_requested.emit)
+        layout.addWidget(self.btn_example)
+        group.setLayout(layout)
+        return group
 
     def _build_model_group(self) -> QGroupBox:
         model_group = QGroupBox('Model & Weights Selection')

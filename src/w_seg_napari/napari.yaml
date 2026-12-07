@@ -20,7 +20,7 @@ contributions:
       title: Save image data with Plant segmentation
     - id: w-seg-napari.make_sample_data
       python_name: w_seg_napari._sample_data:make_sample_data
-      title: Load sample data from Plant segmentation
+      title: Open the Arabidopsis root example image
   readers:
     - command: w-seg-napari.get_reader
       accepts_directories: false
@@ -34,8 +34,8 @@ contributions:
       filename_extensions: ['.tif', '.tiff']
   sample_data:
     - command: w-seg-napari.make_sample_data
-      display_name: Plant segmentation
-      key: unique_id.1
+      display_name: Arabidopsis root cross section (example)
+      key: arabidopsis_root_example
   widgets:
     - command: w-seg-napari.w_seg_master_widget
       display_name: "W-Seg: Pipeline"

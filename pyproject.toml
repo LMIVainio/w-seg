@@ -91,7 +91,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "*" = ["*.yaml"]
-"w_seg_napari" = ["models/*.joblib"]
+"w_seg_napari" = ["models/*.joblib", "example_data/*"]
 
 [tool.setuptools_scm]
 write_to = "src/w_seg_napari/_version.py"

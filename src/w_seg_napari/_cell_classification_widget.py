@@ -29,7 +29,10 @@ from sklearn.pipeline import Pipeline
 import w_seg_napari._wsegutils as w
 from w_seg_napari._busy import busy, busy_handler, register_heavy
 from w_seg_napari._class_copy import copy_classes, parse_class_list
-from w_seg_napari._classifiers import SUPPORTED_CLASSIFIERS
+from w_seg_napari._classifiers import (
+    SUPPORTED_CLASSIFIERS,
+    read_classifier_file,
+)
 
 # Version of the classifier file written by CellClassifierManager.save_model
 CLASSIFIER_SCHEMA_VERSION = 2
@@ -321,13 +324,10 @@ class CellClassifierManager:
         Only load classifier files from sources you trust: joblib files can
         run code when opened.
         """
-        payload = joblib.load(filepath)
-        if not isinstance(payload, dict) or 'pipeline' not in payload:
-            raise ValueError(
-                'This file is not a w-seg classifier (no pipeline found).'
-            )
+        payload = read_classifier_file(filepath)
 
         saved_with = payload.get('sklearn_version')
+        self.saved_sklearn_version = saved_with
         if saved_with and saved_with != sklearn.__version__:
             print(
                 f'[w-seg] Warning: classifier was saved with scikit-learn {saved_with}, '
@@ -994,47 +994,58 @@ class CellClassificationWidget(QWidget):
         path, _ = QFileDialog.getOpenFileName(
             self, 'Load Classifier', '', 'Joblib Model (*.joblib)'
         )
-        if not path:
-            return
-
         if path:
-            try:
-                self.clf_manager.load_model(path)
-                # Measurement settings the model was trained with (flat dict)
-                self.model_config = dict(
-                    self.clf_manager.model_config['feature_extraction_config']
+            self.load_classifier_file(path)
+
+    def load_classifier_file(self, path):
+        """Loads a classifier file into this tab; True when it worked."""
+        try:
+            self.clf_manager.load_model(path)
+            # Measurement settings the model was trained with (flat dict)
+            self.model_config = dict(
+                self.clf_manager.model_config['feature_extraction_config']
+            )
+            n_est = self.clf_manager.hyperparameters.get('n_estimators')
+            if n_est:
+                self.spin_estimators.setValue(int(n_est))
+            self.lbl_status.setText(
+                f'Status: {self.clf_manager.classifier_type} Loaded'
+            )
+            self.check_config_compatibility()
+            if self.cached_df is not None:
+                self.btn_predict.setEnabled(True)
+            saved = getattr(self.clf_manager, 'saved_sklearn_version', None)
+            if saved and saved != sklearn.__version__:
+                QMessageBox.warning(
+                    self,
+                    'Classifier loaded, versions differ',
+                    f'{self.clf_manager.classifier_type} loaded, but it was '
+                    f'saved with scikit-learn {saved} and this is '
+                    f'{sklearn.__version__}. Predictions may fail or be '
+                    'wrong. If they do, train the classifier again.',
                 )
-                n_est = self.clf_manager.hyperparameters.get('n_estimators')
-                if n_est:
-                    self.spin_estimators.setValue(int(n_est))
-                self.lbl_status.setText(
-                    f'Status: {self.clf_manager.classifier_type} Loaded'
-                )
-                self.check_config_compatibility()
-                if self.cached_df is not None:
-                    self.btn_predict.setEnabled(True)
+            else:
                 QMessageBox.information(
                     self,
                     'Success',
                     f'{self.clf_manager.classifier_type} loaded successfully.',
                 )
-                # Enable copy settings button
-                self.btn_copy_config.setEnabled(True)
-                # Sync combo box without triggering signal
-                self.btn_copy_config.setEnabled(bool(self.model_config))
-                self.combo_algo.blockSignals(True)
-                idx = self.combo_algo.findText(
-                    self.clf_manager.classifier_type
-                )
-                if idx >= 0:
-                    self.combo_algo.setCurrentIndex(idx)
-                self.combo_algo.blockSignals(False)
+            # Enable copy settings button
+            self.btn_copy_config.setEnabled(bool(self.model_config))
+            # Sync combo box without triggering signal
+            self.combo_algo.blockSignals(True)
+            idx = self.combo_algo.findText(self.clf_manager.classifier_type)
+            if idx >= 0:
+                self.combo_algo.setCurrentIndex(idx)
+            self.combo_algo.blockSignals(False)
 
-                self._refresh_status_label()
-            except (RuntimeError, ValueError, TypeError, OSError) as e:
-                QMessageBox.critical(
-                    self, 'Error', f'Failed to load model: {str(e)}'
-                )
+            self._refresh_status_label()
+            return True
+        except (RuntimeError, ValueError, TypeError, OSError) as e:
+            QMessageBox.critical(
+                self, 'Error', f'Failed to load model: {str(e)}'
+            )
+            return False
 
     def _on_copy_config_clicked(self):
         if not self.model_config:

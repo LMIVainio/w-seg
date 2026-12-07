@@ -181,6 +181,47 @@ class WSegMasterWidget(QWidget):
     def _wire_tab_signals(self):
         """Wires tab switching events (tabs read the active model themselves)."""
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tab1.example_requested.connect(self.open_example_data)
+
+    def open_example_data(self):
+        """Adds the example image, then asks about the example classifier."""
+        from qtpy.QtWidgets import QMessageBox
+
+        from w_seg_napari import _example_data as ex
+
+        try:
+            image = ex.load_example_image()
+        except (FileNotFoundError, OSError, ValueError) as e:
+            QMessageBox.information(self, 'Example data', str(e))
+            return
+        name = ex.LAYER_NAME
+        if name in self.viewer.layers:
+            self.viewer.layers[name].data = image
+        else:
+            self.viewer.add_image(image, name=name, rgb=image.ndim == 3)
+        combo = self.tab1.w_net_widget.combo_image_layer
+        index = combo.findText(name)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        self.tabs.setCurrentWidget(self.tab1)
+
+        classifier = ex.find_example_classifier()
+        if classifier is None:
+            return
+        import sklearn
+
+        widget = self.tab4.cell_classifier
+        answer = QMessageBox.question(
+            self,
+            'Example classifier',
+            ex.classifier_question(
+                widget.clf_manager.is_trained, sklearn.__version__
+            ),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            widget.load_classifier_file(str(classifier))
 
     def _on_tab_changed(self, index: int):
         """Triggers updates when tabs become active."""

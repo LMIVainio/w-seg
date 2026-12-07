@@ -1,7 +1,1 @@
-# from w_seg import make_sample_data
-
-# add your tests here...
-
-
-def test_something():
-    pass
+# The sample data function is tested in test_example_data.py
