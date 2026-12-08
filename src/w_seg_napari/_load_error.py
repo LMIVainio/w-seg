@@ -27,13 +27,13 @@ def model_load_report(exc: BaseException) -> str:
     text = str(exc)
     parts = [f'{type(exc).__name__}: {text}', '']
     if 'deserializ' in text.lower() or 'from_config' in text.lower():
-        parts += [
+        parts.append(
             'This usually means the model was saved with a different Keras '
             'version than the one installed here (or a layer of the model is '
             'not available in this install). Compare the Keras version below '
-            'with the one used for training, and install that version.',
-            '',
-        ]
+            'with the one used for training, and install that version.'
+        )
+        parts.append('')
     parts += [f'Installed: {environment_summary()}', '']
     parts.append(
         ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
