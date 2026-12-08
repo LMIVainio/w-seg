@@ -275,9 +275,12 @@ class Tab1Pipeline(QScrollArea):
             )
             self.viewer.status = f'[w-seg] Successfully loaded {self.combo_weights.currentText()}'
             self.loaded_weights = self.combo_weights.currentText()
-        except (RuntimeError, ValueError, TypeError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - report everything, keep the GUI alive
             self.status_label.setText('❌ Error loading model!')
             self.viewer.status = f'[w-seg] Failed to load model: {str(e)}'
+            from w_seg_napari._load_error import show_model_load_error
+
+            show_model_load_error(self, e, 'Could not load the model')
 
     def refresh_layer_choices(self):
         """Refreshes layer dropdown choices for widgets contained in this tab."""
